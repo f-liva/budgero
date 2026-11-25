@@ -198,8 +198,13 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     }
   }
 
+  // a halted or terminating process never logs in again (a refresh would fire up to 30 days later)
+  const ended = () => sm.state === 'halted' || sm.state === 'shutting_down';
+  sm.onStateChange((s) => { if (s === 'halted' || s === 'shutting_down') clearTimeout(refreshTimer); });
+
   const scheduleRefresh = (expiresAt: number): void => {
     clearTimeout(refreshTimer);
+    if (ended()) return;
     const delay = expiresAt - REFRESH_LEAD_MS - deps.now();
     refreshTimer = setTimeout(() => (delay > MAX_TIMER_MS ? scheduleRefresh(expiresAt) : void refreshToken()), Math.min(Math.max(delay, 0), MAX_TIMER_MS));
     refreshTimer.unref?.();
@@ -214,8 +219,9 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
         scheduleRefresh(r.expiresAt);
       } catch (e) {
         if (classifyFailure(e) !== 'transport') return void halt('auth_failed');
-        log('warn', 'token refresh: transport failure, retrying', { err: e });
         clearTimeout(refreshTimer);
+        if (ended()) return;
+        log('warn', 'token refresh: transport failure, retrying', { err: e });
         refreshTimer = setTimeout(() => void refreshToken(), 30_000);
         refreshTimer.unref?.();
       }

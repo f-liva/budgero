@@ -231,6 +231,39 @@ describe('login', () => {
     expect(http.login).toHaveBeenCalledTimes(2);
     expect(await fake!.ctx.getToken()).toBe('tok2');
   });
+
+  it.each(['halted', 'shutting_down'] as const)('no token refresh fires once %s (fake timers)', async (end) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    await configure();
+    const http = fakeHttp();
+    http.login.mockImplementation(async () => ({ token: 'tok', expiresAt: Date.now() + 10 * 60_000 }));
+    const { h } = await start([], {}, http);
+    await vi.waitFor(() => expect(fake?.activate).toHaveBeenCalled(), { interval: 1 });
+    await h.ready;
+    if (end === 'halted') h.sm.halt('access_denied');
+    else h.sm.set('shutting_down');
+    await vi.advanceTimersByTimeAsync(40 * 24 * 3600_000);
+    expect(http.login).toHaveBeenCalledTimes(1);
+  });
+
+  it('a refresh transport retry landing after a halt does not re-arm (fake timers)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    await configure();
+    const http = fakeHttp();
+    let release!: () => void;
+    http.login
+      .mockImplementationOnce(async () => ({ token: 'tok', expiresAt: Date.now() + 10 * 60_000 }))
+      .mockImplementationOnce(() => new Promise((_, rej) => { release = () => rej(new TransportFailure('ECONNRESET')); }));
+    const { h } = await start([], {}, http);
+    await vi.waitFor(() => expect(fake?.activate).toHaveBeenCalled(), { interval: 1 });
+    await h.ready;
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 1_000); // refresh in flight
+    expect(http.login).toHaveBeenCalledTimes(2);
+    h.sm.halt('access_denied');
+    release();
+    await vi.advanceTimersByTimeAsync(40 * 24 * 3600_000);
+    expect(http.login).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('activation (real coordinator)', () => {
