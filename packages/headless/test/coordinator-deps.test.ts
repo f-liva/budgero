@@ -19,6 +19,7 @@ import { executeMutationOp } from '@shared/mutations/op-code-registry';
 import { readExitInfo } from '../src/exit-info.js';
 
 class FakeWebSocket {
+  static instances: FakeWebSocket[] = [];
   static OPEN = 1;
   static CONNECTING = 0;
   static CLOSED = 3;
@@ -27,7 +28,13 @@ class FakeWebSocket {
   onclose: (() => void) | null = null;
   onerror: (() => void) | null = null;
   onmessage: ((e: { data: string }) => void) | null = null;
-  send(): void {}
+  sent: string[] = [];
+  constructor(readonly url: string) {
+    FakeWebSocket.instances.push(this);
+  }
+  send(data: string): void {
+    this.sent.push(data);
+  }
   close(): void {
     this.readyState = FakeWebSocket.CLOSED;
     this.onclose?.();
@@ -47,6 +54,7 @@ beforeEach(async () => {
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   vi.spyOn(console, 'info').mockImplementation(() => {});
   vi.spyOn(console, 'debug').mockImplementation(() => {});
+  FakeWebSocket.instances = [];
   vi.stubGlobal('WebSocket', FakeWebSocket);
   installLocalStorageShim();
   resetLoaderError(); // module-level: a captured error must not leak into the next test
@@ -294,6 +302,28 @@ describe('activation through a real RuntimeCoordinator', () => {
     const budgetId = await services.budgets.createBudget({ name: 'B', display_currency: 'EUR', badge_icon: 'x', number_format: 'en-US', create_default_categories: false });
     await executeMutationOp('payees.add', { budgetId, name: 'Esselunga' });
     expect(services.payees.getPayeeNames(budgetId)).toContain('Esselunga');
+  });
+
+  it('a catch-up mutation is recorded in mutation_history under its MutationID (as the app)', async () => {
+    const t = await setup({ blob: true, bound: { present: true, value: 12 }, state: { version: 1, mutation_version: 12 } }); // upstream seeds the cursor at the state head
+    await t.activate();
+    expect(t.sm.haltReason).toBeUndefined();
+    const services = servicesFor(t.coordinator.getDatabase()!);
+    const budgetId = await services.budgets.createBudget({ name: 'B', display_currency: 'EUR', badge_icon: 'x', number_format: 'en-US', create_default_categories: false });
+    const ws = FakeWebSocket.instances.at(-1)!;
+    ws.readyState = FakeWebSocket.OPEN;
+    ws.onopen?.();
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: 'catch_up_response',
+        spaceId: SPACE,
+        mutations: [{ id: 'peer-m-13', version: 13, op: 'payees.add', args: { budgetId, name: 'Esselunga' } }],
+        hasMore: false,
+        latestVersion: 13,
+      }),
+    });
+    await vi.waitFor(() => expect(services.payees.getPayeeNames(budgetId)).toContain('Esselunga'));
+    await vi.waitFor(() => expect(services.mutationHistory.getByMutationId('peer-m-13')).toMatchObject({ op: 'payees.add' }));
   });
 
   it('fresh (blob 404) ⇒ bound undefined even if http still reports an old bound: nothing covered, nothing pruned', async () => {

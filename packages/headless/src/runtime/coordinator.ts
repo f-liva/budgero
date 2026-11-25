@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { RuntimeCoordinator, type RuntimeCoordinatorDeps, type SpaceActivationOutcome, type SpaceSummary } from '@budgero/runtime';
-import { executeMutationOp, getUndoSpec, getInvalidatesForOp } from '@shared/mutations/op-code-registry';
+import { executeMutationOp, getUndoSpec, getInvalidatesForOp, isUnrecordedOp } from '@shared/mutations/op-code-registry';
 import { crashAt } from '../crash-points.js';
 import type { HaltReason } from '../exit-codes.js';
 import type { Mutex } from '../locks.js';
@@ -154,6 +154,31 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
     getUndoSpec: (op) => getUndoSpec(op),
     getInvalidatesForOp: (op) => getInvalidatesForOp(op),
     getInvalidatesForCall: (op, args) => getInvalidatesForOp(op, args),
+    // as AppRuntime (app-runtime.ts recordHistory): the device-local audit log, part of the dumpDb parity
+    recordHistory: (entry) => {
+      try {
+        servicesFor(currentDb!).mutationHistory.record({
+          budgetId: entry.budgetId ?? 0,
+          spaceId: entry.spaceId ?? '',
+          mutationId: entry.mutationId,
+          userId: entry.userId ?? null,
+          op: entry.op,
+          payload: entry.payload,
+          origin: entry.origin,
+          undoOps: entry.undoOps ?? null,
+          redoOps: entry.redoOps ?? null,
+        });
+      } catch { /* as the app: history never fails a mutation */ }
+    },
+    // shortcut: AppRuntime also resolves the budget from the touched entity before falling back to the
+    // space's first budget; identical for a one-budget space (the headless serves one budgetId). Upgrade
+    // if multi-budget spaces must keep per-budget history.
+    resolveHistoryBudgetId: (c) => {
+      if (isUnrecordedOp(c.op)) return null;
+      const b = (c.payload as { budgetId?: unknown } | undefined)?.budgetId;
+      if (typeof b === 'number') return b;
+      return (servicesFor(currentDb!).budgets.getAllBudgets(c.spaceId)[0]?.ID as number | undefined) ?? null;
+    },
     onSpaceActivated,
     skipMutationKeys: () => quarantine.skipKeys(),
     seedCatchUpFailures: () => quarantine.failures.seed(),
