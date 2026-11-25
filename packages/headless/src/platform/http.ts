@@ -1,0 +1,189 @@
+import { readSnapshotVersions, SYNC_PROTOCOL_VERSION } from '@budgero/runtime';
+import type { RuntimeCoordinatorDeps } from '@budgero/runtime';
+
+/** Download-only client: there is deliberately no upload method anywhere in this file. */
+
+/** Every path used, relative to the API base; the contract test checks each against its source. */
+export const HTTP_PATHS = {
+  login: '/auth/local/login',
+  profile: '/profile',
+  budgetSpaces: '/budget-spaces',
+  health: '/health',
+  databaseState: '/database/state',
+  databaseBlob: '/database/blob',
+  versionLatest: '/version/latest',
+} as const;
+
+const TIMEOUT_MS = 30_000;
+const BODY_CAP = 4096;
+
+export class TransportFailure extends Error {
+  constructor(message: string, readonly cause?: unknown) {
+    super(message);
+    this.name = 'TransportFailure';
+  }
+}
+export class ServerFailure extends Error {
+  constructor(readonly status: number, readonly body: string) {
+    super(`server ${status}`);
+    this.name = 'ServerFailure';
+  }
+}
+export class AuthFailure extends Error {
+  constructor() {
+    super('unauthorized');
+    this.name = 'AuthFailure';
+  }
+}
+/** For the caller to throw when a 200 blob fails hash/integrity checks. */
+export class IntegrityFailure extends Error {
+  constructor(message = 'integrity failure') {
+    super(message);
+    this.name = 'IntegrityFailure';
+  }
+}
+
+export function classifyFailure(e: unknown): 'transport' | 'server' {
+  return e instanceof ServerFailure ? 'server' : 'transport';
+}
+
+export const throwingUploadBlob: RuntimeCoordinatorDeps['uploadBlob'] = async () => {
+  throw new Error('headless never uploads');
+};
+
+export interface DatabaseStateBody {
+  version: number;
+  mutation_version?: number;
+  hash?: string;
+}
+
+interface Opts {
+  baseUrl: string;
+  origin: string;
+  getToken: () => string | null;
+  fetch?: typeof fetch;
+}
+
+export class HeadlessHttp {
+  private readonly base: string;
+  private blobBound: { present: boolean; value?: number } = { present: false };
+  private dbState: DatabaseStateBody | undefined;
+
+  constructor(private readonly opts: Opts) {
+    this.base = opts.baseUrl.replace(/\/+$/, '');
+  }
+
+  /** Throws Transport/Server/AuthFailure; returns the Response for 2xx and for 404 when allow404. */
+  private async request(
+    path: string,
+    init: RequestInit = {},
+    allow404 = false
+  ): Promise<Response> {
+    const headers = new Headers(init.headers);
+    headers.set('Origin', this.opts.origin);
+    const token = this.opts.getToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    let res: Response;
+    try {
+      res = await (this.opts.fetch ?? globalThis.fetch)(`${this.base}${path}`, {
+        ...init,
+        headers,
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+    } catch (e) {
+      throw new TransportFailure(e instanceof Error ? e.message : String(e), e);
+    }
+    if (res.ok) return res;
+    if (res.status === 401) throw new AuthFailure();
+    if (res.status === 404 && allow404) return res;
+    if (res.status >= 500) throw new TransportFailure(`http ${res.status}`);
+    throw new ServerFailure(res.status, (await res.text().catch(() => '')).slice(0, BODY_CAP));
+  }
+
+  /**
+   * The login response carries `{token, user}` and no expiry field, so expiry is the
+   * JWT `exp` claim (seconds) of the token, converted to ms epoch.
+   */
+  async login(user: string, password: string): Promise<{ token: string; expiresAt: number }> {
+    const res = await this.request(HTTP_PATHS.login, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: user, password }),
+    });
+    const { token } = (await res.json()) as { token: string };
+    let exp: unknown;
+    try {
+      exp = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString()).exp;
+    } catch {
+      /* handled below */
+    }
+    if (typeof exp !== 'number') throw new ServerFailure(200, 'login token has no exp claim');
+    return { token, expiresAt: exp * 1000 };
+  }
+
+  async getProfile(): Promise<unknown | null> {
+    const res = await this.request(HTTP_PATHS.profile, {}, true);
+    return res.status === 404 ? null : res.json();
+  }
+
+  async listSpaces(): Promise<unknown[]> {
+    return (await this.request(HTTP_PATHS.budgetSpaces)).json() as Promise<unknown[]>;
+  }
+
+  async checkApiHealth(): Promise<boolean> {
+    try {
+      await this.request(HTTP_PATHS.health, { method: 'HEAD' });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async getDatabaseState(spaceId: string): Promise<DatabaseStateBody | null> {
+    const res = await this.request(
+      `${HTTP_PATHS.databaseState}?space_id=${encodeURIComponent(spaceId)}`,
+      {},
+      true
+    );
+    if (res.status === 404) return null;
+    this.dbState = (await res.json()) as DatabaseStateBody;
+    return this.dbState;
+  }
+
+  async downloadBlob(spaceId: string): Promise<{ data: Uint8Array; headers: Headers } | null> {
+    const res = await this.request(
+      `${HTTP_PATHS.databaseBlob}?space_id=${encodeURIComponent(spaceId)}`,
+      { headers: { 'X-Budgero-Protocol': String(SYNC_PROTOCOL_VERSION) } },
+      true
+    );
+    if (res.status === 404) return null;
+    const data = new Uint8Array(await res.arrayBuffer());
+    // Each 200 overwrites: after a hash-mismatch retry loop the last one is the accepted one.
+    const mv = readSnapshotVersions(res.headers).mutationVersion;
+    this.blobBound = mv === undefined ? { present: false } : { present: true, value: mv };
+    return { data, headers: res.headers };
+  }
+
+  async versionLatest(): Promise<{ build_version: string }> {
+    return (await this.request(HTTP_PATHS.versionLatest)).json() as Promise<{
+      build_version: string;
+    }>;
+  }
+
+  lastBlobBound(): { present: boolean; value?: number } {
+    return this.blobBound;
+  }
+
+  lastDatabaseState(): { mutation_version?: number } | undefined {
+    return this.dbState;
+  }
+}
+
+/** Core's FX fetch uses a relative `/api/...` URL; resolve those against the server. */
+export function installFetchBaseUrl(baseUrl: string): void {
+  const original = globalThis.fetch;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+    typeof input === 'string' && input.startsWith('/api/')
+      ? original(new URL(input, baseUrl).toString(), init)
+      : original(input, init)) as typeof fetch;
+}
