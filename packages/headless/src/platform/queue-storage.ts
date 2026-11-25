@@ -1,0 +1,88 @@
+import { join } from 'node:path';
+import { deserializeMutation, type MutationPayload, type QueueStorage } from '@budgero/runtime';
+import { ConfigError } from '../errors.js';
+import { FileChain, readJsonOrAbsent } from './files.js';
+
+export class OutboxRejectedError extends Error {
+  constructor() {
+    super('outbox saves rejected');
+    this.name = 'OutboxRejectedError';
+  }
+}
+
+export interface OutboxHooks {
+  onEnqueued(entry: MutationPayload): void;
+  onDequeued(id: string, cause: 'ack' | 'drop'): void;
+  onClear(): void;
+}
+
+/** Durable outbox (`outbox.json`) that reports enqueue/dequeue to the ledger before each rename. */
+export class OutboxStorage implements QueueStorage {
+  readonly chain: FileChain;
+  private lastSavedIds = new Set<string>();
+  private latest: MutationPayload[] = []; // last queue handed to save (base for dropIds)
+  private others: MutationPayload[] = []; // entries of other spaces, kept verbatim
+  private spaceId: string | undefined;
+  private readonly pendingDrops = new Set<string>();
+  private rejected = false;
+
+  private readonly path: string;
+
+  constructor(dir: string, private readonly hooks: OutboxHooks) {
+    this.path = join(dir, 'outbox.json');
+    this.chain = new FileChain(this.path);
+  }
+
+  async load(spaceId: string): Promise<MutationPayload[]> {
+    const raw = await readJsonOrAbsent<unknown>(this.path);
+    if (raw !== undefined && !Array.isArray(raw)) throw new ConfigError('config:outbox.json');
+    const all = ((raw ?? []) as Record<string, unknown>[]).map((m) => deserializeMutation(m, spaceId));
+    const mine = all.filter((e) => e.spaceId === spaceId);
+    this.others = all.filter((e) => e.spaceId !== spaceId);
+    this.spaceId = spaceId;
+    this.latest = mine;
+    this.lastSavedIds = new Set(mine.map((e) => e.id));
+    return mine;
+  }
+
+  async save(spaceId: string, queue: MutationPayload[]): Promise<void> {
+    if (this.rejected) throw new OutboxRejectedError();
+    return this.write(spaceId, queue);
+  }
+
+  private async write(spaceId: string, queue: MutationPayload[]): Promise<void> {
+    this.spaceId = spaceId;
+    this.latest = [...queue];
+    const ids = new Set(queue.map((e) => e.id));
+    // hooks fire synchronously so the ledger write they issue is queued before the outbox rename (§8.1)
+    for (const e of queue) if (!this.lastSavedIds.has(e.id)) this.hooks.onEnqueued(e);
+    for (const id of this.lastSavedIds) {
+      if (ids.has(id)) continue;
+      this.hooks.onDequeued(id, this.pendingDrops.has(id) ? 'drop' : 'ack');
+    }
+    await this.chain.write([...this.others, ...queue]);
+    // only after the write: a failed drop must still report 'drop' on the next save
+    for (const id of this.lastSavedIds) if (!ids.has(id)) this.pendingDrops.delete(id);
+    this.lastSavedIds = ids;
+  }
+
+  async clear(_spaceId: string): Promise<void> {
+    this.hooks.onClear(); // file untouched: the caller halts queue_cleared
+  }
+
+  /** Every later save() rejects; dropIds() still writes. */
+  rejectSaves(): void {
+    this.rejected = true;
+  }
+
+  /** Admin drop (§8.2): runs after rejectSaves(), so it bypasses the rejection. */
+  async dropIds(ids: string[]): Promise<void> {
+    const drop = new Set(ids);
+    for (const id of drop) if (this.lastSavedIds.has(id)) this.pendingDrops.add(id);
+    await this.write(this.spaceId ?? '', this.latest.filter((e) => !drop.has(e.id)));
+  }
+
+  currentIds(): Set<string> {
+    return new Set(this.lastSavedIds);
+  }
+}

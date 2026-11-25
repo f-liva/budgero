@@ -1,0 +1,124 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { mkdir, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { MutationPayload } from '@budgero/runtime';
+import { OutboxStorage, OutboxRejectedError } from '../src/platform/queue-storage.js';
+
+let dir: string;
+let events: string[];
+const hooks = {
+  onEnqueued: (e: MutationPayload) => events.push(`enq:${e.id}`),
+  onDequeued: (id: string, cause: 'ack' | 'drop') => events.push(`deq:${id}:${cause}`),
+  onClear: () => events.push('clear'),
+};
+const m = (id: string, spaceId = 's1'): MutationPayload => ({
+  id, baseVersion: 1, v: 2, op: 'noop', args: {}, timestamp: new Date('2026-11-01T00:00:00Z'), spaceId,
+});
+const file = () => join(dir, 'outbox.json');
+const onDisk = async () => JSON.parse(await readFile(file(), 'utf8')) as Array<Record<string, unknown>>;
+
+beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'bh-outbox-')); events = []; });
+afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+
+describe('OutboxStorage', () => {
+  it('save with a new id => onEnqueued before the promise resolves, timestamp ISO on disk', async () => {
+    const s = new OutboxStorage(dir, hooks);
+    const p = s.save('s1', [m('a')]);
+    expect(events).toEqual(['enq:a']);
+    await p;
+    expect((await onDisk())[0]).toMatchObject({ id: 'a', timestamp: '2026-11-01T00:00:00.000Z' });
+  });
+
+  it('onEnqueued is observed before the file changes', async () => {
+    const s = new OutboxStorage(dir, {
+      ...hooks,
+      onEnqueued: (e) => { events.push(`enq:${e.id}`); readFile(file(), 'utf8').then(() => events.push('file-existed'), () => events.push('no-file')); },
+    });
+    await s.save('s1', [m('a')]);
+    expect(events).toEqual(['enq:a', 'no-file']);
+  });
+
+  it('save without an id => onDequeued(id, ack)', async () => {
+    const s = new OutboxStorage(dir, hooks);
+    await s.save('s1', [m('a'), m('b')]);
+    events = [];
+    await s.save('s1', [m('b')]);
+    expect(events).toEqual(['deq:a:ack']);
+  });
+
+  it('dropIds => onDequeued(id, drop) and the entry leaves the file', async () => {
+    const s = new OutboxStorage(dir, hooks);
+    await s.save('s1', [m('a'), m('b')]);
+    events = [];
+    await s.dropIds(['a']);
+    expect(events).toEqual(['deq:a:drop']);
+    expect((await onDisk()).map((e) => e.id)).toEqual(['b']);
+    expect([...s.currentIds()]).toEqual(['b']);
+  });
+
+  it('clear => onClear and the file is untouched', async () => {
+    const s = new OutboxStorage(dir, hooks);
+    await s.save('s1', [m('a')]);
+    await s.clear('s1');
+    expect(events).toEqual(['enq:a', 'clear']);
+    expect((await onDisk()).length).toBe(1);
+  });
+
+  it('after rejectSaves every save rejects and the file is untouched', async () => {
+    const s = new OutboxStorage(dir, hooks);
+    await s.save('s1', [m('a')]);
+    const before = await readFile(file(), 'utf8');
+    s.rejectSaves();
+    await expect(s.save('s1', [])).rejects.toBeInstanceOf(OutboxRejectedError);
+    await expect(s.save('s1', [m('a'), m('b')])).rejects.toBeInstanceOf(OutboxRejectedError);
+    expect(await readFile(file(), 'utf8')).toBe(before);
+    expect(events).toEqual(['enq:a']);
+  });
+
+  it('dropIds still succeeds after rejectSaves (admin drop), and a later save still rejects', async () => {
+    const s = new OutboxStorage(dir, hooks);
+    await s.save('s1', [m('a'), m('b')]);
+    s.rejectSaves();
+    events = [];
+    await s.dropIds(['a']);
+    expect(events).toEqual(['deq:a:drop']);
+    const afterDrop = await readFile(file(), 'utf8');
+    expect((JSON.parse(afterDrop) as Array<{ id: string }>).map((e) => e.id)).toEqual(['b']);
+    await expect(s.save('s1', [])).rejects.toBeInstanceOf(OutboxRejectedError);
+    expect(await readFile(file(), 'utf8')).toBe(afterDrop);
+  });
+
+  it('a failed drop write still reports drop (not ack) on the next successful save', async () => {
+    const s = new OutboxStorage(dir, hooks);
+    await s.save('s1', [m('a'), m('b')]);
+    await rm(file());
+    await mkdir(join(file(), 'blocker'), { recursive: true }); // rename onto a non-empty dir fails
+    events = [];
+    await expect(s.dropIds(['a'])).rejects.toThrow();
+    await rm(file(), { recursive: true });
+    events = [];
+    await s.save('s1', [m('b')]);
+    expect(events).toEqual(['deq:a:drop']);
+  });
+
+  it('load on a truncated file rejects config:outbox.json', async () => {
+    await writeFile(file(), '[{"id":"a",');
+    await expect(new OutboxStorage(dir, hooks).load('s1')).rejects.toMatchObject({ reason: 'config:outbox.json' });
+  });
+
+  it('load deserializes, filters by spaceId and seeds the diff', async () => {
+    await writeFile(file(), JSON.stringify([m('a'), m('x', 's2')]));
+    const s = new OutboxStorage(dir, hooks);
+    const got = await s.load('s1');
+    expect(got.map((e) => e.id)).toEqual(['a']);
+    expect(got[0].timestamp).toBeInstanceOf(Date);
+    await s.save('s1', [m('a')]);
+    expect(events).toEqual([]);
+    expect((await onDisk()).map((e) => e.id).sort()).toEqual(['a', 'x']);
+  });
+
+  it('load on a missing file => empty', async () => {
+    expect(await new OutboxStorage(dir, hooks).load('s1')).toEqual([]);
+  });
+});
