@@ -24,6 +24,16 @@ export interface RuntimeCoordinatorDeps {
   onMutationAck?(id: string, version: number): Promise<void> | void;
   /** The server refused a mutation (normalised code). Fire-and-forget. */
   onMutationNacked?(id: string, code: string): void;
+  /**
+   * Remote apply failure hooks (U3b), passed through to the sync transport.
+   * If `onRemoteApplyFailed` throws, the mutation is neither recorded nor
+   * retried via fallback and the receive chain aborts; the caller is expected to halt.
+   */
+  skipMutationKeys?: import('../types').SyncTransportDeps['skipMutationKeys'];
+  onRemoteApplyFailed?: import('../types').SyncTransportDeps['onRemoteApplyFailed'];
+  onQuarantined?: import('../types').SyncTransportDeps['onQuarantined'];
+  onRemoteApplySucceeded?: import('../types').SyncTransportDeps['onRemoteApplySucceeded'];
+  seedCatchUpFailures?: import('../types').SyncTransportDeps['seedCatchUpFailures'];
   getToken(): Promise<string | null>;
 
   checkApiHealth(): Promise<boolean>;
