@@ -70,9 +70,11 @@ export class OfflineQueue {
     }
     this.queue.push(mutation);
     this.persisting.add(mutation.id);
+    const saved = this.queue.map((m) => m.id); // before the await: later pushes are not in this save
     await this.storage.save(this.spaceId, this.queue);
-    // Not in a finally: a rejected save leaves the entry non-durable and unsent.
-    this.persisting.delete(mutation.id);
+    // Not in a finally: a rejected save leaves its entries non-durable and unsent. A resolved one
+    // proves every entry it wrote durable, including one held by an earlier rejected save.
+    for (const id of saved) this.persisting.delete(id);
     logRuntime('debug', 'OfflineQueue', 'Mutation queued', {
       id: mutation.id,
       op: mutation.op,
@@ -288,6 +290,7 @@ export class OfflineQueue {
    */
   async clear(): Promise<void> {
     this.queue = [];
+    this.persisting.clear();
     await this.storage.clear(this.spaceId);
   }
 
@@ -296,6 +299,7 @@ export class OfflineQueue {
    */
   async setQueue(remaining: MutationPayload[]): Promise<void> {
     this.queue = remaining;
+    this.persisting.clear();
     await this.storage.save(this.spaceId, this.queue);
   }
 
