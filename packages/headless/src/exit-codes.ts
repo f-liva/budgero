@@ -1,0 +1,29 @@
+export const EXIT = {
+  REORDERED_OR_DRAIN: 75,
+  APPLY_THROW: 76,
+  RESTORE: 77,
+  RETRY_BOOTSTRAP: 78,
+  CONFIG: 1,
+  TERM: 143,
+} as const;
+
+export type HaltReason =
+  | 'version_mismatch'
+  | 'auth_failed'
+  | 'nack_blocked'
+  | 'protocol_426'
+  | 'space_reset'
+  | 'ws_forbidden'
+  | 'format_too_new'
+  | 'unknown_op'
+  | 'key_changed'
+  | 'password_changed'
+  | 'bootstrap_failed:download'
+  | 'bootstrap_failed:decrypt'
+  | 'bootstrap_failed:migrations'
+  | 'bootstrap_failed:unbound_blob'
+  | 'outbox_write_failed'
+  | 'queue_cleared'
+  | 'access_denied'
+  | 'restore_loop'
+  | 'restore_failed';
