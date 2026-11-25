@@ -44,6 +44,10 @@ export interface RuntimeContext {
 
 export interface RuntimeContextFactoryDeps {
   queueStorage?: QueueStorage;
+  allowUpload?(): boolean;
+  isHalted?(): boolean;
+  onMutationAck?(id: string, version: number): Promise<void> | void;
+  onMutationNacked?(id: string, code: string): void;
   getToken(): Promise<string | null>;
   executeOp(
     op: string,
@@ -174,6 +178,8 @@ export class RuntimeContextFactory {
       canUploadSnapshot: () =>
         (syncRef?.hasInitialCatchUpSettled() ?? false) && !(syncRef?.isCursorBehindAcks() ?? false),
       flushLocalPersistence,
+      allowUpload: this.deps.allowUpload,
+      isHalted: this.deps.isHalted,
       // Restore invariant: after ANY snapshot restore the DB content changed
       // out from under the cursor and the dedup sets. Reseed the cursor to
       // the blob's bound log position, then reset dedup and re-apply queued
@@ -219,7 +225,15 @@ export class RuntimeContextFactory {
         }
       },
       beginRemoteBatch: () => executor.beginInvalidationBatch(),
-      onMutationAck: (mutationId) => offlineQueue.ackMutation(mutationId),
+      // A headless hook runs (and is awaited) before the queue drops the entry;
+      // without one the ack path is unchanged.
+      onMutationAck: this.deps.onMutationAck
+        ? async (mutationId, version) => {
+            await this.deps.onMutationAck?.(mutationId, version);
+            await offlineQueue.ackMutation(mutationId);
+          }
+        : (mutationId) => offlineQueue.ackMutation(mutationId),
+      onMutationNacked: this.deps.onMutationNacked,
       persistLocalDatabase,
       persistLocalDatabaseSoon,
       onConnectionChange: (connected) => {

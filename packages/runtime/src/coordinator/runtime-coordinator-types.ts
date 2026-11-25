@@ -18,6 +18,12 @@ export interface RuntimeCoordinatorDeps {
   queueStorage?: import('../offline-queue').QueueStorage;
   /** Operator-supplied raw key for one space (headless): no master password, no key provisioning. */
   spaceKeySource?: { spaceId: string; key: Uint8Array };
+  /** Headless upload gate, checked before every snapshot capture; false ⇒ skip. */
+  allowUpload?(): boolean;
+  /** Awaited before the offline queue drops an acked mutation. */
+  onMutationAck?(id: string, version: number): Promise<void> | void;
+  /** The server refused a mutation (normalised code). Fire-and-forget. */
+  onMutationNacked?(id: string, code: string): void;
   getToken(): Promise<string | null>;
 
   checkApiHealth(): Promise<boolean>;
@@ -135,6 +141,8 @@ export interface SyncDiagnostics {
   initialCatchUpSettled: boolean;
   /** Local mutations the server has not acknowledged yet. */
   pendingCount: number;
+  /** No cursor-moving message is being handled or buffered for catch-up. */
+  receiveIdle: boolean;
 }
 
 export interface PendingMutationInfo {

@@ -159,6 +159,8 @@ export interface SyncTransportDeps {
    * a mutation stays in the offline queue until this fires for its ID.
    */
   onMutationAck?(mutationId: string, version: number): void | Promise<void>;
+  /** The server refused a mutation; `code` is already normalised. Fire-and-forget. */
+  onMutationNacked?(mutationId: string, code: string): void;
   /** Persist local DB snapshot before advancing durable mutation cursor. */
   persistLocalDatabase?(): Promise<boolean>;
   /**
@@ -240,6 +242,10 @@ export interface DatabaseSyncDeps {
    * complete budget with a partial one.
    */
   canUploadSnapshot?(): boolean;
+  /** Headless upload gate: false ⇒ no snapshot is captured or uploaded. */
+  allowUpload?(): boolean;
+  /** True once the runtime was halted: uploads and restores become no-ops. */
+  isHalted?(): boolean;
   /**
    * Run a pending debounced local persist (and wait for in-flight ones)
    * before a snapshot upload or restore, so the local file never lags the

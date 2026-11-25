@@ -74,6 +74,9 @@ export class RuntimeCoordinator {
 
   private queryClientRef: QueryClientLike | undefined;
 
+  /** Set by halt(): snapshot uploads and restores become no-ops. */
+  private halted = false;
+
   private readonly events: RuntimeCoordinatorEvents;
 
   constructor(deps: RuntimeCoordinatorDeps) {
@@ -96,6 +99,10 @@ export class RuntimeCoordinator {
     const contextFactory = new RuntimeContextFactory(
       {
         queueStorage: deps.queueStorage,
+        allowUpload: deps.allowUpload,
+        isHalted: () => this.halted,
+        onMutationAck: deps.onMutationAck,
+        onMutationNacked: deps.onMutationNacked,
         getToken: () => deps.getToken(),
         executeOp: (op, payload, context) => deps.executeOp(op, payload, context),
         getUndoSpec: (op) => deps.getUndoSpec(op),
@@ -731,7 +738,31 @@ export class RuntimeCoordinator {
       catchUpInProgress: ctx.sync.isCatchUpInProgress(),
       initialCatchUpSettled: ctx.sync.hasInitialCatchUpSettled(),
       pendingCount: ctx.offlineQueue.peekQueueLength(),
+      receiveIdle: ctx.sync.receiveIdle,
     };
+  }
+
+  /**
+   * Halt the current context's sync (headless: the local cache can no longer
+   * be trusted to move forward): the transport is destroyed (no reconnect, no
+   * catch-up recovery), reconnection, connectivity and the remote-blob retry
+   * timer stop, and later snapshot uploads/restores are no-ops. An upload
+   * already past the runUpload check completes. A later init/switchSpace
+   * opens a new context that syncs again. The database stays open for reads.
+   */
+  halt(reason: string): void {
+    this.halted = true;
+    this.log('error', 'Runtime halted', { reason });
+    if (this.remoteBlobRetryTimer) {
+      clearTimeout(this.remoteBlobRetryTimer);
+      this.remoteBlobRetryTimer = null;
+    }
+    this.pendingRemoteBlob = null;
+    this.reconnection.stop();
+    this.connectivity.stop();
+    const ctx = this.activeContext;
+    ctx?.sync.destroy();
+    ctx?.dbSync.destroy();
   }
 
   async getPendingMutations(): Promise<PendingMutationInfo[]> {
