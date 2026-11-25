@@ -16,5 +16,5 @@
       "@budgero/runtime": ["../runtime/src/index.ts"]
     }
   },
-  "include": ["src/**/*", "test/**/*", "../runtime/src/lz4js.d.ts"]
+  "include": ["src/**/*", "test/**/*", "../runtime/src/lz4js.d.ts", "../app/src/vite-env.d.ts"]
 }

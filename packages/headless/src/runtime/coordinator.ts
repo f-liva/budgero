@@ -1,0 +1,171 @@
+import { randomUUID } from 'node:crypto';
+import { RuntimeCoordinator, type RuntimeCoordinatorDeps, type SpaceActivationOutcome, type SpaceSummary } from '@budgero/runtime';
+import { executeMutationOp, getUndoSpec, getInvalidatesForOp } from '@shared/mutations/op-code-registry';
+import type { HaltReason } from '../exit-codes.js';
+import type { Mutex } from '../locks.js';
+import { log } from '../logging.js';
+import { rebuild as defaultRebuild, type RebuildCtx } from '../rebuild.js';
+import type { ExitCode, StateMachine } from '../state.js';
+import { createHeadlessDatabase, headlessMigrationRunner, lastLoaderError, resetLoaderError } from '../platform/database.js';
+import type { FileChain } from '../platform/files.js';
+import { countHalts, recordHalt } from '../platform/halts.js';
+import { AuthFailure, classifyFailure, throwingUploadBlob, type HeadlessHttp } from '../platform/http.js';
+import type { Quarantine } from '../platform/quarantine.js';
+import type { OutboxStorage } from '../platform/queue-storage.js';
+import { buildWebSocketUrl } from '../platform/websocket.js';
+import { RestoreRules } from './restore-rules.js';
+
+export type CoordinatorHttp = Pick<
+  HeadlessHttp,
+  'getDatabaseState' | 'downloadBlob' | 'listSpaces' | 'getProfile' | 'checkApiHealth' | 'lastBlobBound' | 'lastDatabaseState'
+>;
+
+export interface CoordinatorCtx {
+  dir: string;
+  baseUrl: string;
+  spaceId: string;
+  spaceKey: Uint8Array;
+  sm: StateMachine;
+  applyPhaseLock: Mutex;
+  http: CoordinatorHttp;
+  getToken(): Promise<string | null>;
+  outbox: OutboxStorage;
+  quarantine: Quarantine;
+  chains: FileChain[];
+  startedAt: number;
+  /** Test seam; defaults to rebuild(). */
+  rebuild?: (ctx: RebuildCtx) => Promise<never>;
+}
+
+const DECRYPT = /decrypt/i; // space-activation rethrows decrypt errors as 'Decryption failed: …'
+
+export function buildCoordinator(ctx: CoordinatorCtx) {
+  const { sm, http, quarantine, dir } = ctx;
+  let coordinator: RuntimeCoordinator; // assigned below; hooks run only after construction
+  const outboxSize = () => coordinator.peekQueueLength();
+
+  const rebuildCtx: RebuildCtx = {
+    sm,
+    applyPhaseLock: ctx.applyPhaseLock,
+    chains: ctx.chains,
+    coordinator: { halt: (r) => coordinator.halt(r) },
+    dir,
+    startedAt: ctx.startedAt,
+    outboxSize,
+    answerInFlight: async () => {}, // M1 is read-only: no request ever waits in step 5
+  };
+
+  /**
+   * sm.halt + coordinator.halt + halts.log. Known residue: a LocalPersistScheduler debounce timer
+   * armed before the halt may still fire once (runs the no-op forceSave; the exit follows).
+   */
+  const haltWith = async (reason: HaltReason): Promise<void> => {
+    sm.halt(reason);
+    coordinator.halt(reason);
+    await recordHalt(dir, reason).catch((e) => log('error', 'halts.log append failed', { reason, err: e }));
+  };
+  const exit = (code: ExitCode, reason: string): void => {
+    if (sm.scheduleExit(code, reason)) void (ctx.rebuild ?? defaultRebuild)(rebuildCtx);
+  };
+  // 7.4.9: transport ⇒ stop the catch-up already running on the fallback DB, then 78; server ⇒ halt.
+  const failBootstrap = (err: unknown): void => {
+    if (err instanceof AuthFailure) void haltWith('auth_failed'); // classifyFailure would say transport
+    else if (classifyFailure(err) === 'transport') {
+      coordinator.halt('retry_bootstrap');
+      exit(78, 'retry_bootstrap');
+    } else void haltWith('bootstrap_failed:download');
+  };
+
+  const rules = new RestoreRules({
+    sm,
+    applyPhaseLock: ctx.applyPhaseLock,
+    quarantine,
+    halts: { record: (r) => recordHalt(dir, r), count: (r, w) => countHalts(dir, r, w) },
+    outboxSize,
+    http,
+    halt: haltWith,
+    exit,
+    settledAfterRestore: () => coordinator.settledAfterRestore(),
+  });
+
+  const onSpaceActivated = (o: SpaceActivationOutcome): void => {
+    if (sm.haltReason !== undefined || sm.scheduled) return;
+    if (lastLoaderError() !== undefined) return void haltWith('bootstrap_failed:migrations');
+    if (!o.ok) return void haltWith(DECRYPT.test(String((o.error as Error)?.message)) ? 'bootstrap_failed:decrypt' : 'bootstrap_failed:download');
+    if (o.path === 'local_after_download_failure') return failBootstrap(o.fallbackError);
+    if (o.path !== 'server_snapshot' && o.path !== 'fresh') return void haltWith('bootstrap_failed:download');
+    // synchronous from here: connect() returned before onopen, no catch-up page can land first (7.4.10)
+    let bound: number | undefined; // fresh ⇒ undefined whatever http recorded (it is not reset on 404)
+    if (o.path === 'server_snapshot') {
+      const b = http.lastBlobBound();
+      if (b.present) bound = b.value;
+      else {
+        const mv = http.lastDatabaseState()?.mutation_version;
+        if (typeof mv !== 'number') {
+          coordinator.halt('retry_bootstrap');
+          return exit(78, 'unbound_blob_state_unavailable'); // GetLatestVersion failed: transport
+        }
+        if (mv !== 0) return void haltWith('bootstrap_failed:unbound_blob'); // number ≠ 0
+        bound = 0;
+      }
+    }
+    rules.guardWrite(quarantine.recomputeCovered(bound));
+    if (bound !== undefined) rules.guardWrite(quarantine.failures.pruneUpTo(bound));
+  };
+
+  const deps: RuntimeCoordinatorDeps = {
+    spaceKeySource: { spaceId: ctx.spaceId, key: ctx.spaceKey },
+    queueStorage: ctx.outbox,
+    allowUpload: () => false,
+    uploadBlob: throwingUploadBlob,
+    hasLocalDatabase: async () => false,
+    getToken: () => ctx.getToken(),
+    checkApiHealth: () => http.checkApiHealth(),
+    downloadBlob: (spaceId) => http.downloadBlob(spaceId),
+    getDatabaseState: (spaceId) => http.getDatabaseState(spaceId),
+    getProfile: () => http.getProfile() as Promise<{ primary_space_id?: string } | null>,
+    listSpaces: () => http.listSpaces() as Promise<SpaceSummary[]>,
+    createDatabase: (data) => createHeadlessDatabase(data), // opts ignored: no local persistence (R-d)
+    migrationRunner: headlessMigrationRunner,
+    executeOp: (op, payload, context) => executeMutationOp(op, payload, context),
+    getUndoSpec: (op) => getUndoSpec(op),
+    getInvalidatesForOp: (op) => getInvalidatesForOp(op),
+    getInvalidatesForCall: (op, args) => getInvalidatesForOp(op, args),
+    onSpaceActivated,
+    skipMutationKeys: () => quarantine.skipKeys(),
+    seedCatchUpFailures: () => quarantine.failures.seed(),
+    onRemoteApplyFailed: (m, err, path, preceding, willQuarantine) => rules.onRemoteApplyFailed(m, err, path, preceding, willQuarantine),
+    onQuarantined: (m, err) => rules.onQuarantined(m, err),
+    onRemoteApplySucceeded: (key) => rules.guardWrite(quarantine.failures.remove(key)),
+    beforeRestore: (info) => rules.beforeRestore(info),
+    onRestoreCompleted: () => rules.onRestoreCompleted(),
+    reconnectionPolicy: { recentDownloadWindowMs: Number.MAX_SAFE_INTEGER },
+    syncTransportPolicy: {
+      getWebSocketUrl: (spaceId, token) => buildWebSocketUrl(ctx.baseUrl, spaceId, token ?? '', clientSession),
+      onFormatTooNew: () => void haltWith('format_too_new'),
+      onUnknownOpCode: () => void haltWith('unknown_op'),
+      onEncryptionKeyChanged: () => void haltWith('key_changed'),
+      setPasswordChangedReason: () => void haltWith('password_changed'),
+      reloadApp: () => void haltWith('password_changed'),
+    },
+  };
+  const clientSession = randomUUID();
+
+  coordinator = new RuntimeCoordinator(deps);
+  coordinator.onSyncStatus((s) => {
+    if (s.syncError?.code === 'snapshot_unavailable') void haltWith('restore_failed');
+  });
+
+  const activate = async (): Promise<void> => {
+    resetLoaderError();
+    try {
+      await coordinator.init();
+    } catch (e) {
+      // activation failures were already judged in onSpaceActivated; this catches the steps before it
+      if (sm.haltReason === undefined && !sm.scheduled) failBootstrap(e);
+      else log('debug', 'coordinator init failed after a verdict', { err: e });
+    }
+  };
+
+  return { coordinator, activate, rules, deps, haltWith };
+}

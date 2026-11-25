@@ -16,6 +16,7 @@ await build({
     '@shared/runtime/global': './src/platform/global.ts',
     '@shared': '../app/src/shared',
     '@budgero/core/browser': '../core/src/browser.ts',
+    '@budgero/core': '../core/src',
     '@budgero/runtime': '../runtime/src/index.ts',
   },
 });

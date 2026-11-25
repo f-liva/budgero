@@ -68,6 +68,20 @@ describe('rebuild', () => {
     expect(readExitInfo(dir)?.reason).toBe('reordered');
   });
 
+  it('a halt landing while chains.settled() is pending ⇒ no exit, no exit-info', async () => {
+    const calls: string[] = [];
+    const ctx = makeCtx(77, calls);
+    let settle!: () => void;
+    vi.spyOn(ctx.chains[0], 'settled').mockImplementation(() => new Promise<void>((r) => { settle = r; }));
+    void rebuild(ctx);
+    await vi.waitFor(() => expect(settle).toBeDefined());
+    ctx.sm.halt('durable_write_failed');
+    settle();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(exit).not.toHaveBeenCalled();
+    expect(readExitInfo(dir)).toBeFalsy();
+  });
+
   it('a never-resolving waitLandedDequeues is bounded at 30 s', async () => {
     vi.useFakeTimers();
     try {

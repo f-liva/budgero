@@ -26,4 +26,6 @@ export type HaltReason =
   | 'queue_cleared'
   | 'access_denied'
   | 'restore_loop'
-  | 'restore_failed';
+  | 'restore_failed'
+  /** §7.7 extension: a write to failures.json/quarantine.json failed inside a hook. */
+  | 'durable_write_failed';

@@ -52,13 +52,18 @@ async function run(ctx: RebuildCtx, code: number, reason: string): Promise<never
   } catch (err) {
     log('error', 'rebuild step failed, exiting anyway', { err, code, reason });
   } finally {
-    // a 75 landing during the waits replaces the 76/77; fallback because coordinator.halt may clear it
-    ({ code, reason } = ctx.sm.scheduled ?? { code, reason });
-    let outbox = -1; // -1 = outboxSize() threw
-    try { outbox = ctx.outboxSize(); } catch { /* exit regardless */ }
-    writeExitInfo(ctx.dir, { reason, outbox_size: outbox, uptime_s: Math.round((Date.now() - ctx.startedAt) / 1000) });
-    log('info', 'rebuild exit', { code, reason });
-    process.exit(code);
+    if (ctx.sm.haltReason !== undefined) {
+      // a terminal halt is never turned into a 77: stay alive in halted (status/503), no exit-info
+      log('info', 'rebuild cancelled by halt, process stays halted', { code, reason, halt: ctx.sm.haltReason });
+    } else {
+      // a 75 landing during the waits replaces the 76/77; fallback because coordinator.halt may clear it
+      ({ code, reason } = ctx.sm.scheduled ?? { code, reason });
+      let outbox = -1; // -1 = outboxSize() threw
+      try { outbox = ctx.outboxSize(); } catch { /* exit regardless */ }
+      writeExitInfo(ctx.dir, { reason, outbox_size: outbox, uptime_s: Math.round((Date.now() - ctx.startedAt) / 1000) });
+      log('info', 'rebuild exit', { code, reason });
+      process.exit(code);
+    }
   }
-  return new Promise<never>(() => {}); // reached only when process.exit is stubbed
+  return new Promise<never>(() => {}); // reached when halted, or when process.exit is stubbed
 }

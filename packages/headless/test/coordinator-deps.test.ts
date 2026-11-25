@@ -1,0 +1,282 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { compressAndEncryptDatabase, encodeSpaceKey } from '@budgero/runtime';
+import { StateMachine } from '../src/state.js';
+import { Mutex } from '../src/locks.js';
+import { Quarantine } from '../src/platform/quarantine.js';
+import { OutboxStorage } from '../src/platform/queue-storage.js';
+import { installLocalStorageShim } from '../src/platform/storage.js';
+import { createHeadlessDatabase, resetLoaderError } from '../src/platform/database.js';
+import { AuthFailure, ServerFailure, TransportFailure } from '../src/platform/http.js';
+import { buildCoordinator, type CoordinatorHttp } from '../src/runtime/coordinator.js';
+import { rebuild as realRebuild } from '../src/rebuild.js';
+
+class FakeWebSocket {
+  static OPEN = 1;
+  static CONNECTING = 0;
+  static CLOSED = 3;
+  readyState = FakeWebSocket.CONNECTING;
+  onopen: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onmessage: ((e: { data: string }) => void) | null = null;
+  send(): void {}
+  close(): void {
+    this.readyState = FakeWebSocket.CLOSED;
+    this.onclose?.();
+  }
+}
+
+const SPACE = 'space-1';
+const KEY = new Uint8Array(32).fill(7);
+
+let dir: string;
+let built: ReturnType<typeof buildCoordinator> | undefined;
+let settle: Array<() => Promise<unknown>> = [];
+
+beforeEach(async () => {
+  vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as never);
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(console, 'info').mockImplementation(() => {});
+  vi.spyOn(console, 'debug').mockImplementation(() => {});
+  vi.stubGlobal('WebSocket', FakeWebSocket);
+  installLocalStorageShim();
+  resetLoaderError(); // module-level: a captured error must not leak into the next test
+  dir = await mkdtemp(join(tmpdir(), 'bh-coord-'));
+});
+afterEach(async () => {
+  built?.coordinator.destroy();
+  built = undefined;
+  await Promise.allSettled(settle.map((f) => f())); // fire-and-forget writes land before the dir goes
+  settle = [];
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  await rm(dir, { recursive: true, force: true });
+});
+
+let blob: Uint8Array | undefined;
+async function encryptedBlob(): Promise<Uint8Array> {
+  if (!blob) {
+    const db = await createHeadlessDatabase();
+    blob = (await compressAndEncryptDatabase(await db.backup(), encodeSpaceKey(KEY))).encrypted;
+  }
+  return blob;
+}
+
+interface Script {
+  realRebuild?: boolean;
+  blob?: boolean;
+  bound?: { present: boolean; value?: number };
+  state?: { version: number; mutation_version?: number };
+}
+
+async function setup(script: Script = {}) {
+  const sm = new StateMachine();
+  sm.set('bootstrapping');
+  const quarantine = new Quarantine(dir);
+  const outbox = new OutboxStorage(dir, { onEnqueued() {}, onDequeued() {}, onClear() {} });
+  settle.push(() => quarantine.settled(), () => outbox.chain.settled());
+  const data = script.blob ? await encryptedBlob() : undefined;
+  const http: CoordinatorHttp = {
+    getDatabaseState: vi.fn(async () => script.state ?? null),
+    downloadBlob: vi.fn(async () => (data ? { data, headers: new Headers({ 'X-Database-Version': '1' }) } : null)),
+    listSpaces: vi.fn(async () => [
+      { space_id: SPACE, display_name: 'S', owner_user_id: 'u1', role: 'owner', invitation_status: 'accepted', encrypted_space_key: '', created_at: '2024-01-01' },
+    ]),
+    getProfile: vi.fn(async () => ({ primary_space_id: SPACE })),
+    checkApiHealth: vi.fn(async () => true),
+    lastBlobBound: () => script.bound ?? { present: false },
+    lastDatabaseState: () => script.state,
+  };
+  const rebuild = vi.fn(() => new Promise<never>(() => {}));
+  built = buildCoordinator({
+    dir,
+    baseUrl: 'http://budgero.test',
+    spaceId: SPACE,
+    spaceKey: KEY,
+    sm,
+    applyPhaseLock: new Mutex(),
+    http,
+    getToken: async () => 'tok',
+    outbox,
+    quarantine,
+    chains: [],
+    startedAt: Date.now(),
+    rebuild: script.realRebuild ? realRebuild : rebuild,
+  });
+  return { sm, quarantine, http, rebuild, ...built };
+}
+
+describe('coordinator deps (static)', () => {
+  it('allowUpload() === false, uploadBlob rejects, recentDownloadWindowMs === MAX_SAFE_INTEGER', async () => {
+    const { deps } = await setup();
+    expect(deps.allowUpload!()).toBe(false);
+    await expect(deps.uploadBlob(SPACE, new Uint8Array(), 1, 1)).rejects.toThrow();
+    expect(deps.reconnectionPolicy?.recentDownloadWindowMs).toBe(Number.MAX_SAFE_INTEGER);
+    expect(await deps.hasLocalDatabase!('x')).toBe(false);
+    expect(deps.syncTransportPolicy!.getWebSocketUrl!(SPACE, 'tok')).toMatch(/^ws:\/\/budgero\.test\/ws\/sync\?token=tok&space_id=space-1/);
+  });
+
+  it('createDatabase ignores localPersistence and returns an in-memory db', async () => {
+    const { deps } = await setup();
+    const db = await deps.createDatabase(undefined, { path: 'x.db' });
+    expect(await db.forceSave!()).toBe(true);
+  });
+});
+
+describe('onSpaceActivated', () => {
+  it("activation with path 'local' ⇒ halt bootstrap_failed:download", async () => {
+    const { deps, sm } = await setup();
+    deps.onSpaceActivated!({ ok: true, path: 'local', durationMs: 0 });
+    expect(sm.haltReason).toBe('bootstrap_failed:download');
+  });
+
+  it('ok=false with a decryption error ⇒ halt bootstrap_failed:decrypt', async () => {
+    const { deps, sm } = await setup();
+    deps.onSpaceActivated!({ ok: false, path: 'fresh', durationMs: 0, error: new Error('Decryption failed: invalid password or corrupted data') });
+    expect(sm.haltReason).toBe('bootstrap_failed:decrypt');
+  });
+
+  it('download fallback: transport ⇒ exit 78, server ⇒ halt download, 401 ⇒ auth_failed', async () => {
+    let t = await setup();
+    t.deps.onSpaceActivated!({ ok: true, path: 'local_after_download_failure', durationMs: 0, fallbackError: new TransportFailure('ECONNREFUSED') });
+    expect(t.sm.scheduled).toEqual({ code: 78, reason: 'retry_bootstrap' });
+    expect(t.sm.haltReason).toBeUndefined();
+    expect(t.rebuild).toHaveBeenCalledTimes(1);
+    t.coordinator.destroy();
+    t = await setup();
+    t.deps.onSpaceActivated!({ ok: true, path: 'local_after_download_failure', durationMs: 0, fallbackError: new ServerFailure(400, 'bad') });
+    expect(t.sm.haltReason).toBe('bootstrap_failed:download');
+    t.coordinator.destroy();
+    t = await setup();
+    t.deps.onSpaceActivated!({ ok: true, path: 'local_after_download_failure', durationMs: 0, fallbackError: new AuthFailure() });
+    expect(t.sm.haltReason).toBe('auth_failed');
+  });
+
+  it('a swallowed migration failure ⇒ halt bootstrap_failed:migrations', async () => {
+    const { deps, sm } = await setup();
+    const boom = new Error('boom');
+    expect(() => deps.migrationRunner!.runMigrations({ exec: () => { throw boom; }, prepare: () => { throw boom; } } as never)).toThrow();
+    deps.onSpaceActivated!({ ok: true, path: 'server_snapshot', durationMs: 0 });
+    expect(sm.haltReason).toBe('bootstrap_failed:migrations');
+  });
+
+  it('halt hooks: format_too_new, unknown_op, key_changed, password_changed', async () => {
+    const cases: Array<[(d: ReturnType<typeof buildCoordinator>) => void, string]> = [
+      [(b) => b.deps.syncTransportPolicy!.onFormatTooNew!(SPACE, 9), 'format_too_new'],
+      [(b) => b.deps.syncTransportPolicy!.onUnknownOpCode!(SPACE, 'x.y'), 'unknown_op'],
+      [(b) => b.deps.syncTransportPolicy!.onEncryptionKeyChanged!(SPACE, 2), 'key_changed'],
+      [(b) => b.deps.syncTransportPolicy!.setPasswordChangedReason!(), 'password_changed'],
+      [(b) => b.deps.syncTransportPolicy!.reloadApp!(), 'password_changed'],
+    ];
+    for (const [fire, reason] of cases) {
+      const t = await setup();
+      fire(t);
+      expect(t.sm.haltReason).toBe(reason);
+      t.coordinator.destroy();
+    }
+  });
+});
+
+describe('durable write failures inside hooks ⇒ halt durable_write_failed', () => {
+  it('untainted quarantine starts a real rebuild; quarantine.json write fails ⇒ halted, process.exit never called', async () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const t = await setup({ realRebuild: true });
+    let fail!: (e: Error) => void;
+    vi.spyOn(t.quarantine, 'upsert').mockImplementation(() => new Promise<void>((_r, rej) => { fail = rej; }));
+    t.deps.onQuarantined!({ id: 'r1', version: 9 }, new Error('apply boom'));
+    expect(t.sm.scheduled).toEqual({ code: 77, reason: 'quarantine' });
+    fail(new Error('EIO'));
+    await vi.waitFor(() => expect(t.sm.haltReason).toBe('durable_write_failed'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(exit).not.toHaveBeenCalled();
+  });
+
+  it('onRemoteApplySucceeded: failures.remove fails ⇒ halt', async () => {
+    const t = await setup();
+    vi.spyOn(t.quarantine.failures, 'remove').mockRejectedValue(new Error('ENOSPC'));
+    t.deps.onRemoteApplySucceeded!('r1');
+    await vi.waitFor(() => expect(t.sm.haltReason).toBe('durable_write_failed'));
+  });
+
+  it('activation: recomputeCovered write fails ⇒ halt', async () => {
+    const t = await setup();
+    vi.spyOn(t.quarantine, 'recomputeCovered').mockRejectedValue(new Error('EIO'));
+    t.deps.onSpaceActivated!({ ok: true, path: 'fresh', durationMs: 0 });
+    await vi.waitFor(() => expect(t.sm.haltReason).toBe('durable_write_failed'));
+  });
+
+  it('activation: failures.pruneUpTo write fails ⇒ halt', async () => {
+    const t = await setup({ bound: { present: true, value: 3 } });
+    vi.spyOn(t.quarantine.failures, 'pruneUpTo').mockRejectedValue(new Error('EIO'));
+    t.deps.onSpaceActivated!({ ok: true, path: 'server_snapshot', durationMs: 0 });
+    await vi.waitFor(() => expect(t.sm.haltReason).toBe('durable_write_failed'));
+  });
+});
+
+describe('activation through a real RuntimeCoordinator', () => {
+  it('state.mutation_version null ⇒ exit 78 (transport), not unbound_blob', async () => {
+    const t = await setup({ state: { version: 1, mutation_version: null as unknown as number } });
+    t.deps.onSpaceActivated!({ ok: true, path: 'server_snapshot', durationMs: 0 });
+    expect(t.sm.haltReason).toBeUndefined();
+    expect(t.sm.scheduled?.code).toBe(78);
+  });
+
+  it('blob without bound and state.mutation_version 3 ⇒ halt unbound_blob', async () => {
+    const t = await setup({ blob: true, state: { version: 1, mutation_version: 3 } });
+    await t.activate();
+    expect(t.http.downloadBlob).toHaveBeenCalled();
+    expect(t.sm.haltReason).toBe('bootstrap_failed:unbound_blob');
+  });
+
+  it('... mutation_version 0 ⇒ no halt, covered recomputed with 0', async () => {
+    const t = await setup({ blob: true, state: { version: 1, mutation_version: 0 } });
+    await t.quarantine.upsert({ key: 'q0', version: 0, error: { name: 'E', message: 'm' }, at: 'x', tainted: false });
+    const recompute = vi.spyOn(t.quarantine, 'recomputeCovered');
+    const prune = vi.spyOn(t.quarantine.failures, 'pruneUpTo');
+    await t.activate();
+    expect(t.sm.haltReason).toBeUndefined();
+    expect(t.sm.scheduled).toBeNull();
+    expect(recompute).toHaveBeenCalledWith(0);
+    expect(prune).toHaveBeenCalledWith(0);
+    expect(t.quarantine.entries()[0].covered).toBe(true);
+    expect(t.coordinator.getActiveSpaceId()).toBe(SPACE);
+  });
+
+  it('... mutation_version missing ⇒ exit 78 scheduled', async () => {
+    const t = await setup({ blob: true, state: { version: 1 } });
+    await t.activate();
+    expect(t.sm.haltReason).toBeUndefined();
+    expect(t.sm.scheduled).toEqual({ code: 78, reason: 'unbound_blob_state_unavailable' });
+    expect(t.rebuild).toHaveBeenCalledTimes(1);
+  });
+
+  it('blob with a bound ⇒ covered recomputed with that bound', async () => {
+    const t = await setup({ blob: true, bound: { present: true, value: 12 }, state: { version: 1, mutation_version: 20 } });
+    const recompute = vi.spyOn(t.quarantine, 'recomputeCovered');
+    await t.activate();
+    expect(t.sm.haltReason).toBeUndefined();
+    expect(recompute).toHaveBeenCalledWith(12);
+  });
+
+  it('fresh (blob 404) ⇒ bound undefined even if http still reports an old bound: nothing covered, nothing pruned', async () => {
+    const t = await setup({ bound: { present: true, value: 5 }, state: { version: 0, mutation_version: 4 } });
+    const recompute = vi.spyOn(t.quarantine, 'recomputeCovered');
+    const prune = vi.spyOn(t.quarantine.failures, 'pruneUpTo');
+    await t.activate();
+    expect(t.sm.haltReason).toBeUndefined();
+    expect(recompute).toHaveBeenCalledWith(undefined);
+    expect(prune).not.toHaveBeenCalled();
+  });
+
+  it('sync status snapshot_unavailable ⇒ halt restore_failed', async () => {
+    const t = await setup();
+    await t.activate();
+    const events = (t.coordinator as unknown as { events: { emitSyncStatus(s: unknown): void } }).events;
+    events.emitSyncStatus({ isSyncing: false, lastSyncTime: null, syncError: { code: 'snapshot_unavailable', message: 'x' } });
+    expect(t.sm.haltReason).toBe('restore_failed');
+  });
+});
