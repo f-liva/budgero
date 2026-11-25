@@ -4,9 +4,16 @@ import WS, { WebSocketServer } from 'ws';
 
 export type Dir = 'in' | 'out'; // 'in' = server → client
 export type FramePred = (frame: unknown, dir: Dir) => boolean;
-export interface LogEntry { method: string; path: string; status: number; at: number }
+export interface LogEntry { method: string; path: string; status: number; at: number; /** WS upgrades only */ query?: string; origin?: string }
 interface Canned { status: number; body?: string | Uint8Array; headers?: Record<string, string> }
 interface Pair { client: WS; server: WS }
+export interface ProxyOpts {
+  /**
+   * A fresh X-Forwarded-For per HTTP request. The server rate-limits auth per client IP (~10, then one per
+   * 10 s, keyed on X-Forwarded-For) and the bench relaunches the headless hundreds of times from one IP.
+   */
+  spreadClientIps?: boolean;
+}
 
 /** Close codes a peer may send (1005/1006/1015 are reserved for "none"/"abnormal"). */
 const sendable = (code: number) => (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999);
@@ -29,10 +36,10 @@ export class Proxy {
   private server!: Server;
   private port = 0;
 
-  private constructor(private readonly target: string) {}
+  private constructor(private readonly target: string, private readonly opts: ProxyOpts) {}
 
-  static async start(target: string): Promise<Proxy> {
-    const p = new Proxy(target.replace(/\/+$/, ''));
+  static async start(target: string, opts: ProxyOpts = {}): Promise<Proxy> {
+    const p = new Proxy(target.replace(/\/+$/, ''), opts);
     await p.up();
     return p;
   }
@@ -102,8 +109,8 @@ export class Proxy {
     this.wss.close();
   }
 
-  private record(method: string, path: string, status: number): void {
-    this.log.push({ method, path, status, at: Date.now() });
+  private record(method: string, path: string, status: number, extra: Pick<LogEntry, 'query' | 'origin'> = {}): void {
+    this.log.push({ method, path, status, at: Date.now(), ...extra });
   }
 
   private onRequest(req: IncomingMessage, res: import('node:http').ServerResponse): void {
@@ -118,7 +125,9 @@ export class Proxy {
       res.end(c.body);
       return;
     }
-    const up = request(this.target + (req.url ?? '/'), { method, headers: { ...req.headers, host: new URL(this.target).host } }, (ur) => {
+    const fwd: OutgoingHttpHeaders = { ...req.headers, host: new URL(this.target).host };
+    if (this.opts.spreadClientIps) fwd['x-forwarded-for'] = `10.${(Math.random() * 256) | 0}.${(Math.random() * 256) | 0}.${(Math.random() * 256) | 0}`;
+    const up = request(this.target + (req.url ?? '/'), { method, headers: fwd }, (ur) => {
       const headers: OutgoingHttpHeaders = { ...ur.headers };
       for (const s of this.strips) {
         if (s.times > 0 && path.startsWith(s.prefix) && s.name in headers) {
@@ -139,7 +148,9 @@ export class Proxy {
   }
 
   private onUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
-    const path = new URL(req.url ?? '/', 'http://x').pathname;
+    const u = new URL(req.url ?? '/', 'http://x');
+    const path = u.pathname;
+    const extra = { query: u.search, origin: req.headers.origin };
     this.wsUpgrades++;
     const headers: Record<string, string> = {};
     if (req.headers.origin) headers.Origin = req.headers.origin;
@@ -148,7 +159,7 @@ export class Proxy {
     let done = false;
     server.once('unexpected-response', (_r, ur) => {
       done = true;
-      this.record('GET', path, ur.statusCode ?? 0);
+      this.record('GET', path, ur.statusCode ?? 0, extra);
       socket.end(`HTTP/1.1 ${ur.statusCode} ${ur.statusMessage ?? ''}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
       ur.resume();
       server.terminate();
@@ -167,12 +178,12 @@ export class Proxy {
     server.on('error', () => {
       if (done) return;
       done = true;
-      this.record('GET', path, 502);
+      this.record('GET', path, 502, extra);
       socket.destroy();
     });
     server.once('open', () => {
       done = true;
-      this.record('GET', path, 101);
+      this.record('GET', path, 101, extra);
       this.wss.handleUpgrade(req, socket, head, (client) => {
         const pair = { client, server };
         this.pairs.add(pair);
