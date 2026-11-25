@@ -110,7 +110,8 @@ export class Quarantine {
       return this.writeFailures();
     },
     remove: (key: string): Promise<void> => {
-      this.fails.delete(key);
+      // called on every successful remote apply: no fsync'd rewrite when nothing changes
+      if (!this.fails.delete(key)) return Promise.resolve();
       return this.writeFailures();
     },
     pruneUpTo: (bound: number): Promise<void> => {

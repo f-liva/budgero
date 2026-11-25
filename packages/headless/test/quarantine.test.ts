@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtemp, rm, readFile, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Quarantine } from '../src/platform/quarantine.js';
@@ -89,5 +89,19 @@ describe('Quarantine', () => {
     await reloaded.failures.remove('f3');
     await reloaded.failures.upsert({ key: 'f4', version: 20, precedingVersion: 19, tainted: false });
     expect(reloaded.failures.seed().get('f4')).toEqual({ version: 20, precedingVersion: 19 });
+  });
+
+  it('failures.remove of an unknown key writes nothing; a known key still rewrites failures.json', async () => {
+    const q = new Quarantine(dir);
+    await q.failures.upsert({ key: 'f1', version: 5, precedingVersion: 4, tainted: false });
+    const file = join(dir, 'failures.json');
+    const before = (await stat(file, { bigint: true })).mtimeNs;
+    const writes = vi.spyOn(q.failuresChain, 'write');
+    await q.failures.remove('never-failed');
+    expect(writes).not.toHaveBeenCalled();
+    expect((await stat(file, { bigint: true })).mtimeNs).toBe(before);
+    await q.failures.remove('f1');
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(await readFile(file, 'utf8')).entries).toEqual([]);
   });
 });
