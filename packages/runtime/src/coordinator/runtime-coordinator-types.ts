@@ -16,6 +16,8 @@ export type StateChangeListener = (
 export interface RuntimeCoordinatorDeps {
   /** Offline-queue persistence; defaults to IndexedDB. */
   queueStorage?: import('../offline-queue').QueueStorage;
+  /** Operator-supplied raw key for one space (headless): no master password, no key provisioning. */
+  spaceKeySource?: { spaceId: string; key: Uint8Array };
   getToken(): Promise<string | null>;
 
   checkApiHealth(): Promise<boolean>;

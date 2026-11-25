@@ -99,6 +99,7 @@ export type {
 // Components
 export {
   KeyVault,
+  ExternalKeyMismatchError,
   MasterPasswordStore,
   masterPasswordStore,
   IndexedDBStore,

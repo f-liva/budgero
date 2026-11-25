@@ -51,13 +51,19 @@ export class SpaceCatalogService {
     const acceptedSpaces = await this.loadAcceptedSpaces();
     checkAbort(signal);
 
-    await this.ensureSpaceKeys(acceptedSpaces, masterPassword);
+    // An external key opens exactly one space: provision and activate only that one.
+    const { externalSpaceId } = this.deps.keyVault;
+    const targetSpaces = externalSpaceId
+      ? acceptedSpaces.filter((s) => s.space_id === externalSpaceId)
+      : acceptedSpaces;
+
+    await this.ensureSpaceKeys(targetSpaces, masterPassword);
     checkAbort(signal);
 
     await this.cleanupStaleDatabases(acceptedSpaces);
 
     const initialSpace = this.deps.spaceRegistry.resolveInitialSpace(
-      acceptedSpaces,
+      targetSpaces,
       profile?.primary_space_id
     );
     if (!initialSpace) {
