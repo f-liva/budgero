@@ -32,6 +32,9 @@ const keyOf = (m: Mutation) => m.id || `version:${m.version}`;
 
 /** §7.5.4 restore table + failure episode, §8.4 tainted. Every state change goes through the StateMachine. */
 export class RestoreRules {
+  /** Upstream's onQuarantined carries {id, version} only; the op comes with the willQuarantine failure just before it. */
+  private quarantining: { key: string; op?: string } | undefined;
+
   constructor(private readonly d: RestoreRulesDeps) {}
 
   /** Halts durable_write_failed, then rethrows the write error. */
@@ -53,7 +56,8 @@ export class RestoreRules {
   async onRemoteApplyFailed(m: Mutation, _err: unknown, _path: 'live' | 'catch_up', preceding: number, willQuarantine: boolean): Promise<void> {
     const { sm } = this.d;
     const tainted = this.tainted();
-    if (!willQuarantine) {
+    if (willQuarantine) this.quarantining = { key: keyOf(m), op: m.op };
+    else {
       // upstream will restore: first transition opens the episode; a later failure keeps its priorState
       sm.openEpisode(sm.state);
       sm.episode!.applyDirty = true;
@@ -67,10 +71,12 @@ export class RestoreRules {
 
   onQuarantined(m: Mutation, err: unknown): void {
     const key = keyOf(m);
+    const op = m.op ?? (this.quarantining?.key === key ? this.quarantining.op : undefined);
+    this.quarantining = undefined;
     const tainted = this.tainted();
     const e = err instanceof Error ? err : new Error(String(err));
     this.guardWrite(
-      this.d.quarantine.upsert({ key, id: m.id, version: m.version, op: m.op, error: { name: e.name, message: e.message }, at: new Date().toISOString(), tainted }),
+      this.d.quarantine.upsert({ key, id: m.id, version: m.version, op, error: { name: e.name, message: e.message }, at: new Date().toISOString(), tainted }),
     );
     this.guardWrite(this.d.quarantine.failures.remove(key));
     this.d.halts.record('quarantine').catch((cause) => log('error', 'quarantine: halts.log append failed', { key, err: cause }));

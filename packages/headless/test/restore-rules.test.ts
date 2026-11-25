@@ -89,6 +89,18 @@ describe('RestoreRules — failure episode', () => {
     expect(await countHalts(dir, 'quarantine', 60_000)).toBe(1);
   });
 
+  it('onQuarantined as upstream calls it ({id, version}, no op) ⇒ op from the willQuarantine failure (found by bench)', async () => {
+    const t = setup();
+    await t.rules.onRemoteApplyFailed(m, err, 'catch_up', 8, false);
+    await t.rules.onRemoteApplyFailed(m, err, 'catch_up', 8, true);
+    t.rules.onQuarantined({ id: m.id, version: m.version }, err);
+    expect(t.quarantine.entries()[0]).toMatchObject({ key: 'r1', op: 'transactions.add' });
+    // another key never inherits it (an undecodable payload has no op at all)
+    await t.rules.onRemoteApplyFailed({ id: 'r2', version: 10 }, err, 'catch_up', 9, true);
+    t.rules.onQuarantined({ id: 'r2', version: 10 }, err);
+    expect(t.quarantine.entries().find((e) => e.key === 'r2')?.op).toBeUndefined();
+  });
+
   it('onQuarantined with outbox>0 ⇒ tainted, nothing scheduled', async () => {
     const t = setup({ outbox: 2 });
     t.rules.onQuarantined(m, err);
