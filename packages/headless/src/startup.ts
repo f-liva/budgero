@@ -1,0 +1,414 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { WsMessage } from '@budgero/runtime';
+import { DEFAULT_CONFIG_DIR, DEFAULT_PORT, loadConfig, type HeadlessConfig, type Token } from './config.js';
+import { configureCrashPoints, crashAt, CRASH_POINTS, type CrashPoint } from './crash-points.js';
+import { ConfigError } from './errors.js';
+import type { HaltReason } from './exit-codes.js';
+import { clearExitInfo, writeExitInfo } from './exit-info.js';
+import { Mutex } from './locks.js';
+import { log } from './logging.js';
+import { StateMachine, type ExitCode } from './state.js';
+import { BUNDLED_VERSION } from './version.js';
+import type { FileChain } from './platform/files.js';
+import { AuthFailure, classifyFailure, HeadlessHttp } from './platform/http.js';
+import { Ledger } from './platform/ledger.js';
+import { Quarantine } from './platform/quarantine.js';
+import { OutboxStorage } from './platform/queue-storage.js';
+import { installLocalStorageShim } from './platform/storage.js';
+import { installWebSocketShim, type WebSocketShimOptions } from './platform/websocket.js';
+import { buildCoordinator, type CoordinatorCtx, type CoordinatorHttp } from './runtime/coordinator.js';
+
+export interface ApiServer {
+  close(): Promise<void>;
+}
+export interface LastExit {
+  ts: string;
+  code: number;
+  reason: string;
+  outbox_size: number;
+}
+/** Mutable: filled in as startup progresses (for /v1/status). */
+export interface StartupInfo {
+  lastExit?: LastExit;
+  serverVersion?: string;
+  bundledVersion: string;
+}
+/** What Task 16's startApi receives; stores are absent in not_configured. */
+export interface ApiCtx {
+  sm: StateMachine;
+  dir: string;
+  port: number;
+  tokens: Token[];
+  config?: HeadlessConfig;
+  info: StartupInfo;
+  ledger?: Ledger;
+  quarantine?: Quarantine;
+  outbox?: OutboxStorage;
+}
+
+export type StartupHttp = CoordinatorHttp & Pick<HeadlessHttp, 'versionLatest' | 'login'>;
+type Built = {
+  coordinator: { halt(reason: string): void; getSyncDiagnostics(): { blobVersion?: number; initialCatchUpSettled: boolean } | null };
+  activate(): Promise<void>;
+  rules: { onSocketOpenOrClose(): void };
+  haltWith(reason: HaltReason): Promise<void>;
+  exit(code: ExitCode, reason: string): void;
+};
+
+export interface MainDeps {
+  http: (opts: { baseUrl: string; origin: string; getToken: () => string | null }) => StartupHttp;
+  installWebSocketShim: (opts: WebSocketShimOptions) => void;
+  buildCoordinator: (ctx: CoordinatorCtx) => Built;
+  startApi: (ctx: ApiCtx) => Promise<ApiServer>;
+  exit: (code: number) => never;
+  now: () => number;
+}
+
+export const defaultDeps: MainDeps = {
+  http: (o) => new HeadlessHttp(o),
+  installWebSocketShim,
+  buildCoordinator,
+  startApi: async () => ({ close: async () => {} }), // Task 16 plugs in the REST server
+  exit: (code) => process.exit(code),
+  now: () => Date.now(),
+};
+
+const REFRESH_LEAD_MS = 5 * 60_000;
+const MAX_TIMER_MS = 2 ** 31 - 1; // setTimeout fires at once above this (720 h TTL is larger)
+const POLL_MS = 250;
+
+interface Args { dir: string; bench: boolean; crashAt?: CrashPoint; error?: string }
+
+export function parseArgs(argv: string[]): Args {
+  const args: Args = { dir: DEFAULT_CONFIG_DIR, bench: false };
+  for (let i = 0; i < argv.length; i++) {
+    const [flag, inline] = argv[i]!.split(/=(.*)/s, 2) as [string, string | undefined];
+    const value = () => inline ?? argv[++i];
+    if (flag === '--bench') args.bench = true;
+    else if (flag === '--config-dir') args.dir = value() ?? args.dir;
+    else if (flag === '--backoff-ms') value(); // the supervisor's; accepted and ignored here
+    else if (flag === '--crash-at') {
+      const p = value();
+      if ((CRASH_POINTS as readonly string[]).includes(p ?? '')) args.crashAt = p as CrashPoint;
+      else args.error ??= 'config:crash-at';
+    } else args.error ??= 'config:argv';
+  }
+  return args;
+}
+
+/** Supervisor-written JSON lines; malformed lines are skipped. */
+async function readLastExit(dir: string): Promise<LastExit | undefined> {
+  let text: string;
+  try {
+    text = await readFile(join(dir, 'rebuilds.log'), 'utf8');
+  } catch {
+    return undefined;
+  }
+  let last: LastExit | undefined;
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      last = JSON.parse(line) as LastExit;
+    } catch {
+      log('warn', 'rebuilds.log: skipping malformed line');
+    }
+  }
+  return last;
+}
+
+export interface Startup {
+  sm: StateMachine;
+  run(): Promise<void>;
+  shutdown(): Promise<void>;
+  fatal(err: unknown): void;
+  stop(): Promise<void>;
+  blobCheckPassed(): boolean;
+}
+
+/** §7.4 steps 1–10. Signals are wired by main.ts onto shutdown()/fatal(). */
+export function runStartup(argv: string[], deps: MainDeps): Startup {
+  const sm = new StateMachine();
+  const applyPhaseLock = new Mutex();
+  const startedAt = deps.now();
+  const args = parseArgs(argv);
+  const { dir } = args;
+  const info: StartupInfo = { bundledVersion: BUNDLED_VERSION };
+  const chains: FileChain[] = [];
+  let outbox: OutboxStorage | undefined;
+  let built: Built | undefined;
+  let api: ApiServer | undefined;
+  let token: string | null = null;
+  let stopped = false;
+  let exiting = false;
+  let blobCheckPassed = false;
+  let consecutive401 = 0;
+  let refreshTimer: NodeJS.Timeout | undefined;
+  let refreshing: Promise<void> | undefined;
+  let settleTimer: NodeJS.Timeout | undefined;
+  const sleeps = new Set<NodeJS.Timeout>();
+
+  const uptime = () => Math.round((deps.now() - startedAt) / 1000);
+  const outboxSize = () => outbox?.currentIds().size ?? 0;
+  const aborted = () => stopped || exiting || sm.haltReason !== undefined || sm.scheduled !== null || sm.state === 'shutting_down';
+  const exitNow = (code: number, reason: string, outbox_size = outboxSize()): void => {
+    exiting = true;
+    writeExitInfo(dir, { reason, outbox_size, uptime_s: uptime() });
+    log('info', 'worker exit', { code, reason });
+    deps.exit(code);
+  };
+  const halt = (reason: HaltReason) => built!.haltWith(reason);
+  const sleep = (ms: number) =>
+    new Promise<void>((r) => {
+      const t = setTimeout(() => { sleeps.delete(t); r(); }, ms);
+      sleeps.add(t);
+    });
+
+  /** Transport ⇒ retry with backoff 1 s → 30 s; undefined when aborted meanwhile. */
+  async function withRetry<T>(what: string, fn: () => Promise<T>): Promise<T | undefined> {
+    for (let delay = 1000; ; delay = Math.min(delay * 2, 30_000)) {
+      if (aborted()) return undefined;
+      try {
+        return await fn();
+      } catch (e) {
+        if (e instanceof AuthFailure || classifyFailure(e) !== 'transport') throw e; // AuthFailure classifies as transport
+        log('warn', `${what}: transport failure, retrying`, { err: e, delayMs: delay });
+        await sleep(delay);
+      }
+    }
+  }
+
+  const scheduleRefresh = (expiresAt: number): void => {
+    clearTimeout(refreshTimer);
+    const delay = expiresAt - REFRESH_LEAD_MS - deps.now();
+    refreshTimer = setTimeout(() => (delay > MAX_TIMER_MS ? scheduleRefresh(expiresAt) : void refreshToken()), Math.min(Math.max(delay, 0), MAX_TIMER_MS));
+    refreshTimer.unref?.();
+  };
+
+  /** Re-login; a 401 (or any non-transport failure) ⇒ halt auth_failed; transport ⇒ retry in 30 s. */
+  const refreshToken = (): Promise<void> =>
+    (refreshing ??= (async () => {
+      try {
+        const r = await http.login(config!.user, password!);
+        token = r.token;
+        scheduleRefresh(r.expiresAt);
+      } catch (e) {
+        if (e instanceof AuthFailure || classifyFailure(e) !== 'transport') return void halt('auth_failed');
+        log('warn', 'token refresh: transport failure, retrying', { err: e });
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => void refreshToken(), 30_000);
+        refreshTimer.unref?.();
+      }
+    })().finally(() => { refreshing = undefined; }));
+
+  let config: HeadlessConfig | undefined;
+  let password: string | undefined;
+  let http!: StartupHttp;
+  const blobVersion = () => built?.coordinator.getSyncDiagnostics()?.blobVersion ?? 0;
+
+  async function onOpen(): Promise<void> {
+    consecutive401 = 0;
+    blobCheckPassed = false; // gate closed until this connection's check passes
+    try {
+      const state = await http.getDatabaseState(config!.spaceId);
+      if (state && state.version > blobVersion()) {
+        sm.set('draining', 'blob_newer');
+        built!.exit(77, 'blob_newer');
+      } else blobCheckPassed = true;
+    } catch (e) {
+      log('warn', 'blob check failed, retried on the next open', { err: e });
+    }
+    built!.rules.onSocketOpenOrClose();
+  }
+
+  const wsOptions = (origin: string, readOnly: boolean): WebSocketShimOptions => ({
+    origin,
+    readOnly,
+    onOpen: () => void onOpen(),
+    onUpgradeStatus: (status) => {
+      if (status === 426) void halt('protocol_426');
+      else if (status === 404) void halt('space_reset');
+      else if (status === 403) void halt('ws_forbidden');
+      else if (status === 401) {
+        if (++consecutive401 >= 2) void halt('auth_failed');
+        else void refreshToken();
+      }
+    },
+    onCloseReason: (reason) => {
+      blobCheckPassed = false;
+      if (reason === 'space_reset') void halt('space_reset');
+      else if (reason === 'member_removed' || reason === 'blocked') void halt('access_denied');
+      built!.rules.onSocketOpenOrClose();
+    },
+    onFrameOut: () => 'send', // M1: the send window and latch come with writes (M2)
+    onFrameIn: (frame: WsMessage) => {
+      if (frame.type === 'mutation_applied' || frame.mutations?.length) crashAt('ws_before_apply');
+      // the 77 follows from beforeRestore({reason:'out_of_band'})
+      if (frame.type === 'sync_state_changed' && frame.out_of_band === true && typeof frame.version === 'number' && frame.version > blobVersion()) {
+        sm.set('draining', 'out_of_band');
+      }
+    },
+  });
+
+  function watchSettled(): void {
+    const check = () => {
+      if (aborted()) return void clearInterval(settleTimer);
+      if (!built!.coordinator.getSyncDiagnostics()?.initialCatchUpSettled) return;
+      clearInterval(settleTimer);
+      if (sm.startupDrain) return; // stays draining until the outbox empties (75)
+      if (sm.episode) sm.episode.priorState = 'live'; // a restore episode closes back to live
+      else sm.set('live', 'catch_up_settled');
+    };
+    settleTimer = setInterval(check, POLL_MS);
+    settleTimer.unref?.();
+    check();
+  }
+
+  async function run(): Promise<void> {
+    // 1. CLI, exit-info, crash points, localStorage, config
+    clearExitInfo(dir);
+    if (args.error) return exitNow(1, args.error, 0);
+    configureCrashPoints({ dir, point: args.crashAt });
+    installLocalStorageShim();
+    let loaded: Awaited<ReturnType<typeof loadConfig>>;
+    try {
+      loaded = await loadConfig(dir, process.getuid!());
+    } catch (e) {
+      if (e instanceof ConfigError) return exitNow(1, e.reason, 0);
+      throw e;
+    }
+    if (loaded === 'not_configured') {
+      sm.set('not_configured');
+      api = await deps.startApi({ sm, dir, port: DEFAULT_PORT, tokens: [], info });
+      return;
+    }
+    config = loaded.config;
+    password = loaded.secrets.password;
+    const { spaceId } = config;
+    sm.set('bootstrapping');
+    // 2. tokens: loaded with the config, handed to the API below
+    // 3. rebuilds.log
+    info.lastExit = await readLastExit(dir);
+    // 4. ledger reconciliation
+    let pending: Set<string> | undefined; // drain tracker, armed after reconciliation
+    const box: OutboxStorage = new OutboxStorage(dir, {
+      onEnqueued: (e) => void pending?.add(e.id),
+      onDequeued: (id) => {
+        if (!pending?.delete(id) || pending.size > 0 || !sm.startupDrain) return;
+        built?.exit(75, 'drain_complete'); // idempotent: scheduleExit accepts only the first
+      },
+      onClear: () => void built?.haltWith('queue_cleared'),
+    });
+    outbox = box;
+    const ledger = new Ledger(dir, (id) => box.currentIds().has(id));
+    const quarantine = new Quarantine(dir);
+    chains.push(box.chain, ledger.chain, quarantine.chain, quarantine.failuresChain);
+    try {
+      const entries = await box.load(spaceId);
+      await ledger.load();
+      await quarantine.load();
+      const { append, remove } = ledger.reconcile(box.currentIds(), entries);
+      if (append.length || remove.length) {
+        const drop = new Set(remove);
+        await box.save(spaceId, [...entries.filter((e) => !drop.has(e.id)), ...append]);
+      }
+      await ledger.save();
+      if (box.currentIds().size === 0) await quarantine.dropTainted();
+    } catch (e) {
+      if (e instanceof ConfigError) return exitNow(1, e.reason, 0);
+      throw e;
+    }
+    pending = box.currentIds();
+    if (pending.size > 0) {
+      sm.startupDrain = true;
+      sm.set('draining', 'startup_drain');
+    }
+    api = await deps.startApi({ sm, dir, port: config.port, tokens: loaded.secrets.tokens, config, info, ledger, quarantine, outbox: box });
+    // 5. nacked check: admin routes only, no activation, no halts.log entry
+    const ids = box.currentIds();
+    if (ledger.records().some((r) => r.ops.some((o) => o.state === 'nacked' && ids.has(o.opId)))) {
+      sm.set('outbox_blocked', 'nack_blocked');
+      return;
+    }
+    // 6. read-only check
+    if (config.readOnly && ids.size > 0) return exitNow(1, 'outbox_in_readonly');
+    // shim before the coordinator: the transport reads globalThis.WebSocket
+    const origin = process.env.BUDGERO_ORIGIN ?? new URL(config.url).origin;
+    http = deps.http({ baseUrl: config.url, origin, getToken: () => token });
+    deps.installWebSocketShim(wsOptions(origin, config.readOnly));
+    built = deps.buildCoordinator({
+      dir,
+      baseUrl: config.url,
+      spaceId,
+      spaceKey: loaded.secrets.spaceKey,
+      sm,
+      applyPhaseLock,
+      http,
+      getToken: async () => token,
+      outbox: box,
+      quarantine,
+      chains,
+      startedAt,
+    });
+    // 7. version check
+    let version: { build_version: string } | undefined;
+    try {
+      version = await withRetry('version check', () => http.versionLatest());
+    } catch (e) {
+      log('error', 'version check failed', { err: e });
+      return void (await halt('version_mismatch'));
+    }
+    if (!version) return;
+    info.serverVersion = version.build_version;
+    if (args.bench && BUNDLED_VERSION === 'dev') {
+      log('warn', 'bench with an unversioned bundle: server version not checked', { server: version.build_version });
+    } else if (version.build_version === 'unknown' || version.build_version !== BUNDLED_VERSION) {
+      log('error', 'version mismatch', { server: version.build_version, bundled: BUNDLED_VERSION });
+      return void (await halt('version_mismatch'));
+    }
+    // 8. login
+    let session: { token: string; expiresAt: number } | undefined;
+    try {
+      session = await withRetry('login', () => http.login(config!.user, password!));
+    } catch (e) {
+      log('error', 'login failed', { err: e });
+      return void (await halt('auth_failed'));
+    }
+    if (!session || aborted()) return;
+    token = session.token;
+    scheduleRefresh(session.expiresAt);
+    // 9. activate (10 runs inside onSpaceActivated)
+    await built.activate();
+    crashAt('before_catchup_settled');
+    watchSettled();
+  }
+
+  async function shutdown(): Promise<void> {
+    if (exiting) return;
+    exiting = true;
+    sm.set('shutting_down');
+    try {
+      await applyPhaseLock.waitIdle();
+      built?.coordinator.halt('shutdown');
+      await Promise.all(chains.map((c) => c.settled()));
+    } catch (e) {
+      log('error', 'shutdown step failed, exiting anyway', { err: e });
+    }
+    exitNow(143, 'term'); // direct, never via scheduleExit: nothing may outrank it
+  }
+
+  function fatal(err: unknown): void {
+    log('error', 'uncaught', { err });
+    exitNow(1, 'uncaught');
+  }
+
+  async function stop(): Promise<void> {
+    stopped = true;
+    clearTimeout(refreshTimer);
+    clearInterval(settleTimer);
+    for (const t of sleeps) clearTimeout(t);
+    await api?.close();
+  }
+
+  return { sm, run, shutdown, fatal, stop, blobCheckPassed: () => blobCheckPassed };
+}

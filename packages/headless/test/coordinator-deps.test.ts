@@ -12,6 +12,8 @@ import { createHeadlessDatabase, resetLoaderError } from '../src/platform/databa
 import { AuthFailure, ServerFailure, TransportFailure } from '../src/platform/http.js';
 import { buildCoordinator, type CoordinatorHttp } from '../src/runtime/coordinator.js';
 import { rebuild as realRebuild } from '../src/rebuild.js';
+import { configureCrashPoints } from '../src/crash-points.js';
+import { readExitInfo } from '../src/exit-info.js';
 
 class FakeWebSocket {
   static OPEN = 1;
@@ -118,6 +120,23 @@ describe('coordinator deps (static)', () => {
     expect(deps.reconnectionPolicy?.recentDownloadWindowMs).toBe(Number.MAX_SAFE_INTEGER);
     expect(await deps.hasLocalDatabase!('x')).toBe(false);
     expect(deps.syncTransportPolicy!.getWebSocketUrl!(SPACE, 'tok')).toMatch(/^ws:\/\/budgero\.test\/ws\/sync\?token=tok&space_id=space-1/);
+  });
+
+  it('crash points snapshot_download and create_database fire inside the deps', async () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const { deps } = await setup();
+    try {
+      configureCrashPoints({ dir, point: 'snapshot_download' });
+      await deps.downloadBlob(SPACE);
+      expect(exit).toHaveBeenLastCalledWith(137);
+      expect(readExitInfo(dir)?.reason).toBe('crash_at:snapshot_download');
+      configureCrashPoints({ dir, point: 'create_database' });
+      await deps.createDatabase(undefined, {});
+      expect(readExitInfo(dir)?.reason).toBe('crash_at:create_database');
+      expect(exit).toHaveBeenCalledTimes(2);
+    } finally {
+      configureCrashPoints({ dir });
+    }
   });
 
   it('createDatabase ignores localPersistence and returns an in-memory db', async () => {

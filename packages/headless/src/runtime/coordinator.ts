@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { RuntimeCoordinator, type RuntimeCoordinatorDeps, type SpaceActivationOutcome, type SpaceSummary } from '@budgero/runtime';
 import { executeMutationOp, getUndoSpec, getInvalidatesForOp } from '@shared/mutations/op-code-registry';
+import { crashAt } from '../crash-points.js';
 import type { HaltReason } from '../exit-codes.js';
 import type { Mutex } from '../locks.js';
 import { log } from '../logging.js';
@@ -121,11 +122,18 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
     hasLocalDatabase: async () => false,
     getToken: () => ctx.getToken(),
     checkApiHealth: () => http.checkApiHealth(),
-    downloadBlob: (spaceId) => http.downloadBlob(spaceId),
+    downloadBlob: async (spaceId) => {
+      const blob = await http.downloadBlob(spaceId);
+      crashAt('snapshot_download');
+      return blob;
+    },
     getDatabaseState: (spaceId) => http.getDatabaseState(spaceId),
     getProfile: () => http.getProfile() as Promise<{ primary_space_id?: string } | null>,
     listSpaces: () => http.listSpaces() as Promise<SpaceSummary[]>,
-    createDatabase: (data) => createHeadlessDatabase(data), // opts ignored: no local persistence (R-d)
+    createDatabase: (data) => {
+      crashAt('create_database');
+      return createHeadlessDatabase(data); // opts ignored: no local persistence (R-d)
+    },
     migrationRunner: headlessMigrationRunner,
     executeOp: (op, payload, context) => executeMutationOp(op, payload, context),
     getUndoSpec: (op) => getUndoSpec(op),
@@ -167,5 +175,5 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
     }
   };
 
-  return { coordinator, activate, rules, deps, haltWith };
+  return { coordinator, activate, rules, deps, haltWith, exit };
 }
