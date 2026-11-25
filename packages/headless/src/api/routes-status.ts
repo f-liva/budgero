@@ -6,7 +6,7 @@ import type { OpState } from '../platform/ledger.js';
 import type { HeadlessState } from '../state.js';
 import type { ApiCtx } from '../startup.js';
 import { readServices } from './routes-read.js';
-import { json, NOT_FOUND, type Route } from './result.js';
+import { json, NOT_FOUND, NOT_READY, type Route } from './result.js';
 
 const DAY_MS = 86_400_000;
 const HEALTHY: ReadonlySet<HeadlessState> = new Set(['not_configured', 'bootstrapping', 'draining', 'live']);
@@ -102,6 +102,15 @@ export const statusRoutes: Route[] = [
       const op = rec?.ops.find((o) => o.opId === id);
       if (!rec || !op) return NOT_FOUND;
       return json(200, { id, state: PUBLIC_STATE[op.state] ?? op.state, version: op.version ?? null, reordered: rec.reordered });
+    },
+  },
+  {
+    // bench only (§12): the live DB bytes, for dumpDb comparisons against the peer
+    method: 'GET', path: /^\/v1\/debug\/db$/, kind: 'admin',
+    handle: async (ctx) => {
+      if (ctx.bench !== true) return NOT_FOUND;
+      const db = ctx.coordinator()?.getDatabase?.() as { backup(): Uint8Array | Promise<Uint8Array> } | undefined;
+      return db ? json(200, await db.backup()) : NOT_READY;
     },
   },
 ];

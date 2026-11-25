@@ -74,8 +74,9 @@ async function dispatch(ctx: ApiCtx, req: IncomingMessage): Promise<Result> {
 }
 
 function send(res: ServerResponse, r: Result): void {
-  const body = JSON.stringify(r.body);
-  res.writeHead(r.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  const binary = r.body instanceof Uint8Array;
+  const body = binary ? (r.body as Uint8Array) : JSON.stringify(r.body);
+  res.writeHead(r.status, { 'content-type': binary ? 'application/octet-stream' : 'application/json', 'content-length': Buffer.byteLength(body) });
   res.end(body);
 }
 

@@ -59,6 +59,8 @@ export interface ApiCtx {
   /** Exit through the coordinator (rebuild); before step 6 straight to the supervisor. */
   exit: (code: ExitCode, reason: string) => void;
   halt: (reason: HaltReason) => Promise<void>;
+  /** `--bench`: opens GET /v1/debug/db. */
+  bench?: boolean;
 }
 
 export type StartupHttp = CoordinatorHttp & Pick<HeadlessHttp, 'versionLatest' | 'login'>;
@@ -296,7 +298,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       throw e;
     }
     const apiBase = {
-      sm, dir, info, applyPhaseLock,
+      sm, dir, info, applyPhaseLock, bench: args.bench,
       coordinator: () => built?.coordinator,
       exit: (code: ExitCode, reason: string) => {
         if (built) built.exit(code, reason);

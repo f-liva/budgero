@@ -141,6 +141,24 @@ describe('auth', () => {
   });
 });
 
+describe('GET /v1/debug/db (--bench only)', () => {
+  it('404 without bench, even for admin', async () => {
+    f = await seeded('live');
+    expect((await f.req('GET', '/v1/debug/db', ADMIN)).status).toBe(404);
+  });
+
+  it('with bench: admin gets db.backup() bytes, read token 403', async () => {
+    f = await apiFixture({ state: 'live', db, over: { bench: true } });
+    expect((await f.req('GET', '/v1/debug/db', READ)).status).toBe(403);
+    const res = await f.req('GET', '/v1/debug/db', ADMIN);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('application/octet-stream');
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    expect(Buffer.from(bytes.subarray(0, 15)).toString()).toBe('SQLite format 3');
+    expect(bytes.length).toBe((await (db as { backup(): Promise<Uint8Array> }).backup()).length);
+  });
+});
+
 describe('server lifecycle', () => {
   it('listens until close() and logs the port once', async () => {
     f = await apiFixture({ state: 'not_configured' });
