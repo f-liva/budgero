@@ -96,7 +96,8 @@ export class HeadlessHttp {
     if (res.ok) return res;
     if (res.status === 401) throw new AuthFailure();
     if (res.status === 404 && allow404) return res;
-    if (res.status >= 500) throw new TransportFailure(`http ${res.status}`);
+    // 429 too: transient (the server's login limiter refills one attempt per ~10 s), a rebuild loop must wait, not halt
+    if (res.status >= 500 || res.status === 429) throw new TransportFailure(`http ${res.status}`);
     throw new ServerFailure(res.status, (await res.text().catch(() => '')).slice(0, BODY_CAP));
   }
 

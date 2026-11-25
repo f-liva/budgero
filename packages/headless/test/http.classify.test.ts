@@ -28,6 +28,12 @@ describe('failure classification', () => {
     const { http } = make(() => new Response('x', { status: 503 }));
     expect(classifyFailure(await http.listSpaces().catch((x) => x))).toBe('transport');
   });
+  it('429 (the server login limiter: ~10 per IP, then 1 per 10 s) is transport: retried, never auth_failed', async () => {
+    const { http } = make(() => new Response('{"message":"too many attempts, please try again later"}', { status: 429 }));
+    const e = await http.login('u', 'p').catch((x) => x);
+    expect(e).toBeInstanceOf(TransportFailure);
+    expect(classifyFailure(e)).toBe('transport');
+  });
   it('422 with body is server', async () => {
     const { http } = make(() => new Response('bad input', { status: 422 }));
     const e = await http.listSpaces().catch((x) => x);
