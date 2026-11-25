@@ -91,6 +91,16 @@ describe('bound recording', () => {
     await http.getDatabaseState('s');
     expect(http.lastDatabaseState()).toEqual({ version: 3, mutation_version: 7 });
   });
+  it('a 404 after a 200 resets the recorded state and bound (no stale body)', async () => {
+    const seq: Response[] = [Response.json({ version: 3, mutation_version: 7 }), new Response('', { status: 404 }), blob('9'), new Response('', { status: 404 })];
+    const { http } = make(() => seq.shift()!);
+    await http.getDatabaseState('s');
+    expect(await http.getDatabaseState('s')).toBeNull();
+    expect(http.lastDatabaseState()).toBeUndefined();
+    await http.downloadBlob('s');
+    expect(await http.downloadBlob('s')).toBeNull();
+    expect(http.lastBlobBound()).toEqual({ present: false });
+  });
 });
 
 describe('requests', () => {

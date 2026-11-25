@@ -109,7 +109,7 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
     if (o.path === 'local_after_download_failure') return failBootstrap(o.fallbackError);
     if (o.path !== 'server_snapshot' && o.path !== 'fresh') return void haltWith('bootstrap_failed:download');
     // synchronous from here: connect() returned before onopen, no catch-up page can land first (7.4.10)
-    let bound: number | undefined; // fresh ⇒ undefined whatever http recorded (it is not reset on 404)
+    let bound: number | undefined; // fresh ⇒ undefined
     if (o.path === 'server_snapshot') {
       const b = http.lastBlobBound();
       if (b.present) bound = b.value;

@@ -152,7 +152,10 @@ export class HeadlessHttp {
       {},
       true
     );
-    if (res.status === 404) return null;
+    if (res.status === 404) {
+      this.dbState = undefined; // never judge a later restore against a stale body
+      return null;
+    }
     this.dbState = (await res.json()) as DatabaseStateBody;
     return this.dbState;
   }
@@ -163,7 +166,10 @@ export class HeadlessHttp {
       { headers: { 'X-Budgero-Protocol': String(SYNC_PROTOCOL_VERSION) } },
       true
     );
-    if (res.status === 404) return null;
+    if (res.status === 404) {
+      this.blobBound = { present: false };
+      return null;
+    }
     const data = new Uint8Array(await res.arrayBuffer());
     // Each 200 overwrites: after a hash-mismatch retry loop the last one is the accepted one.
     const mv = readSnapshotVersions(res.headers).mutationVersion;
