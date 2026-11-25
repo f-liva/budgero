@@ -14,6 +14,8 @@ export type StateChangeListener = (
 ) => void;
 
 export interface RuntimeCoordinatorDeps {
+  /** Offline-queue persistence; defaults to IndexedDB. */
+  queueStorage?: import('../offline-queue').QueueStorage;
   getToken(): Promise<string | null>;
 
   checkApiHealth(): Promise<boolean>;

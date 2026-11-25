@@ -94,6 +94,7 @@ export class RuntimeCoordinator {
     this.spaceRegistry = new SpaceRegistry();
     const contextFactory = new RuntimeContextFactory(
       {
+        queueStorage: deps.queueStorage,
         getToken: () => deps.getToken(),
         executeOp: (op, payload, context) => deps.executeOp(op, payload, context),
         getUndoSpec: (op) => deps.getUndoSpec(op),
