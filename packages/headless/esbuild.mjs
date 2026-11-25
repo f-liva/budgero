@@ -1,4 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
+
+// Startup halts version_mismatch unless this equals the server's build_version, which the
+// server reads from the same monorepo package.json (appmeta.detectBuildVersion): not git describe.
+const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
 
 await build({
   entryPoints: ['src/main.ts'],
@@ -10,6 +15,11 @@ await build({
   external: ['sql.js'],
   banner: {
     js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
+  },
+  define: {
+    __BUNDLED_VERSION__: JSON.stringify(version),
+    // Vite-only; registry modules read it (e.g. api-client.ts). Unknown keys read as undefined.
+    'import.meta.env': JSON.stringify({ MODE: 'production', DEV: false, PROD: true, SSR: true }),
   },
   alias: {
     '@lingui/core/macro': './src/platform/lingui.ts',
