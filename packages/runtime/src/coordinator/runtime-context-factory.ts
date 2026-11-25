@@ -53,6 +53,8 @@ export interface RuntimeContextFactoryDeps {
   onQuarantined?: import('../types').SyncTransportDeps['onQuarantined'];
   onRemoteApplySucceeded?: import('../types').SyncTransportDeps['onRemoteApplySucceeded'];
   seedCatchUpFailures?: import('../types').SyncTransportDeps['seedCatchUpFailures'];
+  beforeRestore?: import('../types').DatabaseSyncDeps['beforeRestore'];
+  onRestoreCompleted?(): void;
   getToken(): Promise<string | null>;
   executeOp(
     op: string,
@@ -185,6 +187,10 @@ export class RuntimeContextFactory {
       flushLocalPersistence,
       allowUpload: this.deps.allowUpload,
       isHalted: this.deps.isHalted,
+      beforeRestore: (info) => {
+        syncRef?.markRestorePending();
+        return this.deps.beforeRestore?.(info);
+      },
       // Restore invariant: after ANY snapshot restore the DB content changed
       // out from under the cursor and the dedup sets. Reseed the cursor to
       // the blob's bound log position, then reset dedup and re-apply queued
@@ -281,7 +287,7 @@ export class RuntimeContextFactory {
           spaceId,
         });
 
-        const restored = await dbSync.downloadAndRestore();
+        const restored = await dbSync.downloadAndRestore({ reason: 'catchup_unsafe' });
         if (!restored) {
           throw new SnapshotUnavailableError();
         }
@@ -320,6 +326,14 @@ export class RuntimeContextFactory {
           throw new Error('Failed to persist local database after catch-up recovery');
         }
 
+        try {
+          this.deps.onRestoreCompleted?.();
+        } catch (error) {
+          this.deps.log?.('warn', 'RuntimeContextFactory', 'observer_hook_failed', {
+            hook: 'onRestoreCompleted',
+            error: errorMessage(error),
+          });
+        }
         return { mutationVersion, blobVersion };
       },
       ...this.transportPolicyDeps(),

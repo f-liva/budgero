@@ -108,6 +108,8 @@ export class RuntimeCoordinator {
         onQuarantined: deps.onQuarantined,
         onRemoteApplySucceeded: deps.onRemoteApplySucceeded,
         seedCatchUpFailures: deps.seedCatchUpFailures,
+        beforeRestore: deps.beforeRestore,
+        onRestoreCompleted: deps.onRestoreCompleted,
         getToken: () => deps.getToken(),
         executeOp: (op, payload, context) => deps.executeOp(op, payload, context),
         getUndoSpec: (op) => deps.getUndoSpec(op),
@@ -660,7 +662,7 @@ export class RuntimeCoordinator {
     }
     let restored: boolean | undefined;
     try {
-      restored = await this.activeContext?.dbSync.downloadAndRestore();
+      restored = await this.activeContext?.dbSync.downloadAndRestore({ reason: 'out_of_band' });
     } catch (error) {
       if (error instanceof ApiUnreachableError) {
         this.log('debug', 'Skipped download: API unreachable');
@@ -768,6 +770,15 @@ export class RuntimeCoordinator {
     const ctx = this.activeContext;
     ctx?.sync.destroy();
     ctx?.dbSync.destroy();
+  }
+
+  /**
+   * Resolves at catch-up completion of the connection opened after the most
+   * recent restore (the current connection's if none happened). No timeout:
+   * never resolves while sync is down or halted.
+   */
+  settledAfterRestore(): Promise<void> {
+    return this.activeContext?.sync.catchUpSettled() ?? Promise.resolve();
   }
 
   async getPendingMutations(): Promise<PendingMutationInfo[]> {

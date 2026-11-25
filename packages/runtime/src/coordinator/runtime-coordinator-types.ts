@@ -34,6 +34,10 @@ export interface RuntimeCoordinatorDeps {
   onQuarantined?: import('../types').SyncTransportDeps['onQuarantined'];
   onRemoteApplySucceeded?: import('../types').SyncTransportDeps['onRemoteApplySucceeded'];
   seedCatchUpFailures?: import('../types').SyncTransportDeps['seedCatchUpFailures'];
+  /** Awaited after a snapshot was downloaded, before db.restore() (U3c). */
+  beforeRestore?(info: { reason?: import('../types').RestoreReason }): Promise<void>;
+  /** The catch-up-unsafe snapshot recovery completed normally. Sync; a throw is only logged. */
+  onRestoreCompleted?(): void;
   getToken(): Promise<string | null>;
 
   checkApiHealth(): Promise<boolean>;
