@@ -11,7 +11,7 @@ import { log } from './logging.js';
 import { StateMachine, type ExitCode } from './state.js';
 import { BUNDLED_VERSION } from './version.js';
 import type { FileChain } from './platform/files.js';
-import { AuthFailure, classifyFailure, HeadlessHttp } from './platform/http.js';
+import { classifyFailure, HeadlessHttp } from './platform/http.js';
 import { recordHalt } from './platform/halts.js';
 import { Ledger } from './platform/ledger.js';
 import { Quarantine } from './platform/quarantine.js';
@@ -191,7 +191,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       try {
         return await fn();
       } catch (e) {
-        if (e instanceof AuthFailure || classifyFailure(e) !== 'transport') throw e; // AuthFailure classifies as transport
+        if (classifyFailure(e) !== 'transport') throw e;
         log('warn', `${what}: transport failure, retrying`, { err: e, delayMs: delay });
         await sleep(delay);
       }
@@ -213,7 +213,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
         token = r.token;
         scheduleRefresh(r.expiresAt);
       } catch (e) {
-        if (e instanceof AuthFailure || classifyFailure(e) !== 'transport') return void halt('auth_failed');
+        if (classifyFailure(e) !== 'transport') return void halt('auth_failed');
         log('warn', 'token refresh: transport failure, retrying', { err: e });
         clearTimeout(refreshTimer);
         refreshTimer = setTimeout(() => void refreshToken(), 30_000);

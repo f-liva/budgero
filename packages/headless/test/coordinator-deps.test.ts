@@ -84,6 +84,8 @@ interface Script {
   blob?: boolean;
   bound?: { present: boolean; value?: number };
   state?: { version: number; mutation_version?: number };
+  spaceId?: string;
+  listSpaces?: () => Promise<unknown[]>;
 }
 
 async function setup(script: Script = {}) {
@@ -96,7 +98,7 @@ async function setup(script: Script = {}) {
   const http: CoordinatorHttp = {
     getDatabaseState: vi.fn(async () => script.state ?? null),
     downloadBlob: vi.fn(async () => (data ? { data, headers: new Headers({ 'X-Database-Version': '1' }) } : null)),
-    listSpaces: vi.fn(async () => [
+    listSpaces: script.listSpaces ? vi.fn(script.listSpaces) as never : vi.fn(async () => [
       { space_id: SPACE, display_name: 'S', owner_user_id: 'u1', role: 'owner', invitation_status: 'accepted', encrypted_space_key: '', created_at: '2024-01-01' },
     ]),
     getProfile: vi.fn(async () => ({ primary_space_id: SPACE })),
@@ -108,7 +110,7 @@ async function setup(script: Script = {}) {
   built = buildCoordinator({
     dir,
     baseUrl: 'http://budgero.test',
-    spaceId: SPACE,
+    spaceId: script.spaceId ?? SPACE,
     spaceKey: KEY,
     sm,
     applyPhaseLock: new Mutex(),
@@ -244,6 +246,50 @@ describe('durable write failures inside hooks ⇒ halt durable_write_failed', ()
     vi.spyOn(t.quarantine.failures, 'pruneUpTo').mockRejectedValue(new Error('EIO'));
     t.deps.onSpaceActivated!({ ok: true, path: 'server_snapshot', durationMs: 0 });
     await vi.waitFor(() => expect(t.sm.haltReason).toBe('durable_write_failed'));
+  });
+});
+
+describe('bootstrap failures before activation (I1)', () => {
+  const logged = () => (process.stdout.write as unknown as { mock: { calls: unknown[][] } }).mock.calls.map((c) => String(c[0])).join('');
+
+  it('wrong spaceId (not in the accepted list) ⇒ halt access_denied, error logged', async () => {
+    const t = await setup({ spaceId: 'space-not-mine' });
+    await t.activate();
+    expect(t.sm.haltReason).toBe('access_denied');
+    expect(t.sm.scheduled).toBeNull();
+    expect(logged()).toContain('NoWorkspaceToActivateError');
+    expect(logged()).toContain('No workspace available to activate');
+  });
+
+  it('no accepted space at all ⇒ halt access_denied', async () => {
+    const t = await setup({ listSpaces: async () => [] });
+    await t.activate();
+    expect(t.sm.haltReason).toBe('access_denied');
+  });
+
+  it('ExternalKeyMismatchError ⇒ halt access_denied', async () => {
+    const { ExternalKeyMismatchError } = await import('@budgero/runtime');
+    const t = await setup();
+    t.deps.onSpaceActivated!({ ok: true, path: 'local_after_download_failure', durationMs: 0, fallbackError: new ExternalKeyMismatchError('a', 'b') });
+    expect(t.sm.haltReason).toBe('access_denied');
+  });
+
+  it('listSpaces transport failure with no cache ⇒ exit 78 (offline error), logged', async () => {
+    const t = await setup({ listSpaces: async () => { throw new TransportFailure('ECONNREFUSED'); } });
+    await t.activate();
+    expect(t.sm.haltReason).toBeUndefined();
+    expect(t.sm.scheduled).toEqual({ code: 78, reason: 'retry_bootstrap' });
+    expect(logged()).toContain('WorkspacesOfflineError');
+  });
+
+  it('a TransportFailure wrapped in a cause ⇒ transport; an AuthFailure in a cause ⇒ auth_failed', async () => {
+    let t = await setup();
+    t.deps.onSpaceActivated!({ ok: true, path: 'local_after_download_failure', durationMs: 0, fallbackError: new Error('wrapped', { cause: new TransportFailure('x') }) });
+    expect(t.sm.scheduled?.code).toBe(78);
+    t.coordinator.destroy();
+    t = await setup();
+    t.deps.onSpaceActivated!({ ok: true, path: 'local_after_download_failure', durationMs: 0, fallbackError: new Error('wrapped', { cause: new AuthFailure() }) });
+    expect(t.sm.haltReason).toBe('auth_failed');
   });
 });
 

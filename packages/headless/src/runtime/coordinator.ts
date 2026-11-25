@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { RuntimeCoordinator, type RuntimeCoordinatorDeps, type SpaceActivationOutcome, type SpaceSummary } from '@budgero/runtime';
+import {
+  ExternalKeyMismatchError,
+  NoAcceptedSpacesError,
+  NoWorkspaceToActivateError,
+  RuntimeCoordinator,
+  type RuntimeCoordinatorDeps, type SpaceActivationOutcome, type SpaceSummary,
+} from '@budgero/runtime';
 import { executeMutationOp, getUndoSpec, getInvalidatesForOp, isUnrecordedOp } from '@shared/mutations/op-code-registry';
 import { crashAt } from '../crash-points.js';
 import type { HaltReason } from '../exit-codes.js';
@@ -11,7 +17,7 @@ import { createHeadlessDatabase, headlessMigrationRunner, lastLoaderError, reset
 import type { FileChain } from '../platform/files.js';
 import { setHeadlessRuntime } from '../platform/global.js';
 import { countHalts, recordHalt } from '../platform/halts.js';
-import { AuthFailure, classifyFailure, throwingUploadBlob, type HeadlessHttp } from '../platform/http.js';
+import { classifyFailure, throwingUploadBlob, type HeadlessHttp } from '../platform/http.js';
 import type { Quarantine } from '../platform/quarantine.js';
 import type { OutboxStorage } from '../platform/queue-storage.js';
 import { servicesFor } from '../platform/services.js';
@@ -71,9 +77,14 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
     if (sm.scheduleExit(code, reason)) void (ctx.rebuild ?? defaultRebuild)(rebuildCtx);
   };
   // 7.4.9: transport ⇒ stop the catch-up already running on the fallback DB, then 78; server ⇒ halt.
+  // The space is not ours to open (wrong spaceId, not a member, no accepted space): retrying cannot help.
+  const ACCESS_DENIED = [ExternalKeyMismatchError, NoWorkspaceToActivateError, NoAcceptedSpacesError];
   const failBootstrap = (err: unknown): void => {
-    if (err instanceof AuthFailure) void haltWith('auth_failed'); // classifyFailure would say transport
-    else if (classifyFailure(err) === 'transport') {
+    log('error', 'bootstrap failed', { err }); // redactor keeps name + message only
+    const kind = classifyFailure(err);
+    if (ACCESS_DENIED.some((C) => err instanceof C)) void haltWith('access_denied');
+    else if (kind === 'auth') void haltWith('auth_failed');
+    else if (kind === 'transport') {
       coordinator.halt('retry_bootstrap');
       exit(78, 'retry_bootstrap');
     } else void haltWith('bootstrap_failed:download');

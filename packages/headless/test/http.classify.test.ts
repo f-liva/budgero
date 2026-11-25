@@ -44,7 +44,14 @@ describe('failure classification', () => {
   });
   it('401 is AuthFailure', async () => {
     const { http } = make(() => new Response('', { status: 401 }));
-    await expect(http.listSpaces()).rejects.toBeInstanceOf(AuthFailure);
+    const e = await http.listSpaces().catch((x) => x);
+    expect(e).toBeInstanceOf(AuthFailure);
+    expect(classifyFailure(e)).toBe('auth');
+  });
+  it('classification walks .cause', () => {
+    expect(classifyFailure(new Error('w', { cause: new AuthFailure() }))).toBe('auth');
+    expect(classifyFailure(new Error('w', { cause: new ServerFailure(400, '') }))).toBe('server');
+    expect(classifyFailure(new Error('w', { cause: new TransportFailure('x') }))).toBe('transport');
   });
   it('404 is null for blob/state/profile, ServerFailure for listSpaces/versionLatest', async () => {
     const { http } = make(() => new Response('', { status: 404 }));

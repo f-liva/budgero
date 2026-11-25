@@ -43,8 +43,14 @@ export class IntegrityFailure extends Error {
   }
 }
 
-export function classifyFailure(e: unknown): 'transport' | 'server' {
-  return e instanceof ServerFailure ? 'server' : 'transport';
+/** Walks `.cause`; anything not recognised (timeouts, fetch TypeErrors) is transport. */
+export function classifyFailure(e: unknown): 'transport' | 'server' | 'auth' {
+  for (let c = e, depth = 0; c instanceof Error && depth < 8; c = c.cause, depth++) {
+    if (c instanceof AuthFailure) return 'auth';
+    if (c instanceof ServerFailure) return 'server';
+    if (c instanceof TransportFailure) return 'transport';
+  }
+  return 'transport';
 }
 
 export const throwingUploadBlob: RuntimeCoordinatorDeps['uploadBlob'] = async () => {

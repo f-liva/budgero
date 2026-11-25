@@ -20,6 +20,22 @@ export class NoAcceptedSpacesError extends Error {
   }
 }
 
+/** No accepted space matches the target (e.g. an external key for a space the user cannot open). */
+export class NoWorkspaceToActivateError extends Error {
+  constructor() {
+    super('No workspace available to activate');
+    this.name = 'NoWorkspaceToActivateError';
+  }
+}
+
+/** listSpaces failed and no cached space list exists: retryable. */
+export class WorkspacesOfflineError extends Error {
+  constructor(readonly cause?: unknown) {
+    super('Unable to load workspaces while offline.');
+    this.name = 'WorkspacesOfflineError';
+  }
+}
+
 export function isNoAcceptedSpacesError(error: unknown): boolean {
   return error instanceof NoAcceptedSpacesError;
 }
@@ -67,7 +83,7 @@ export class SpaceCatalogService {
       profile?.primary_space_id
     );
     if (!initialSpace) {
-      throw new Error('No workspace available to activate');
+      throw new NoWorkspaceToActivateError();
     }
     return initialSpace.space_id;
   }
@@ -139,7 +155,7 @@ export class SpaceCatalogService {
       if (cached?.length) {
         spaces = cached;
       } else {
-        throw new Error('Unable to load workspaces while offline.');
+        throw new WorkspacesOfflineError(error);
       }
     }
 
