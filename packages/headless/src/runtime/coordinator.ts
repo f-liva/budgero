@@ -9,10 +9,12 @@ import { rebuild as defaultRebuild, type RebuildCtx } from '../rebuild.js';
 import type { ExitCode, StateMachine } from '../state.js';
 import { createHeadlessDatabase, headlessMigrationRunner, lastLoaderError, resetLoaderError } from '../platform/database.js';
 import type { FileChain } from '../platform/files.js';
+import { setHeadlessRuntime } from '../platform/global.js';
 import { countHalts, recordHalt } from '../platform/halts.js';
 import { AuthFailure, classifyFailure, throwingUploadBlob, type HeadlessHttp } from '../platform/http.js';
 import type { Quarantine } from '../platform/quarantine.js';
 import type { OutboxStorage } from '../platform/queue-storage.js';
+import { servicesFor } from '../platform/services.js';
 import { buildWebSocketUrl } from '../platform/websocket.js';
 import { RestoreRules } from './restore-rules.js';
 
@@ -114,6 +116,17 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
     if (bound !== undefined) rules.guardWrite(quarantine.failures.pruneUpTo(bound));
   };
 
+  // The op registry reads getRuntime().services() (S()). Bound to the newest DB the runtime created: the
+  // outbox reapply after a snapshot runs on it before activation reports and before the context swap.
+  let currentDb: object | undefined;
+  const bindRuntime = (db: object): void => {
+    if (currentDb === undefined) {
+      // validates now (calls services()); a throw leaves currentDb unset so the next DB retries
+      setHeadlessRuntime({ services: () => servicesFor(currentDb ?? db), mutationsRouter: () => null }); // no undo replay here
+    }
+    currentDb = db;
+  };
+
   const deps: RuntimeCoordinatorDeps = {
     spaceKeySource: { spaceId: ctx.spaceId, key: ctx.spaceKey },
     queueStorage: ctx.outbox,
@@ -130,9 +143,11 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
     getDatabaseState: (spaceId) => http.getDatabaseState(spaceId),
     getProfile: () => http.getProfile() as Promise<{ primary_space_id?: string } | null>,
     listSpaces: () => http.listSpaces() as Promise<SpaceSummary[]>,
-    createDatabase: (data) => {
+    createDatabase: async (data) => {
       crashAt('create_database');
-      return createHeadlessDatabase(data); // opts ignored: no local persistence (R-d)
+      const db = await createHeadlessDatabase(data); // opts ignored: no local persistence (R-d)
+      bindRuntime(db);
+      return db;
     },
     migrationRunner: headlessMigrationRunner,
     executeOp: (op, payload, context) => executeMutationOp(op, payload, context),

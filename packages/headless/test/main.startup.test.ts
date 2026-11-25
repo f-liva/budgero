@@ -122,6 +122,7 @@ async function start(extra: string[] = [], over: Partial<MainDeps> = {}, http = 
     installWebSocketShim: (o) => { ws = o; },
     buildCoordinator: ((ctx: CoordinatorCtx) => (fake = fakeBuilt(ctx, activate))) as never,
     exit: ((code: number) => { exitCodes.push(code); }) as never,
+    startApi: async () => ({ close: async () => {} }),
     ...over,
   });
   handles.push(h);
@@ -137,6 +138,21 @@ describe('startup order', () => {
     expect(calls.filter((c) => ['version', 'login', 'activate'].includes(c))).toEqual(['version', 'login', 'activate']);
     await vi.waitFor(() => expect(h.sm.state).toBe('live'));
     expect(fake!.ctx.chains).toHaveLength(4);
+  });
+
+  it('reads open (info.readsOpen) only after an activation without a verdict', async () => {
+    await configure();
+    const startApi = vi.fn(async () => ({ close: async () => {} }));
+    const { h } = await start([], { startApi });
+    await h.ready;
+    const ctx = (startApi.mock.calls[0] as unknown as [{ info: { readsOpen?: boolean }; coordinator(): unknown }])[0];
+    expect(ctx.info.readsOpen).toBe(true);
+    expect(ctx.coordinator()).toBe(fake!.coordinator);
+    await h.stop();
+    const startApi2 = vi.fn(async () => ({ close: async () => {} }));
+    const { h: h2 } = await start([], { startApi: startApi2 }, fakeHttp(), async (c) => { c.sm.halt('bootstrap_failed:decrypt'); });
+    await h2.ready;
+    expect((startApi2.mock.calls[0] as unknown as [{ info: { readsOpen?: boolean } }])[0].info.readsOpen).toBeUndefined();
   });
 
   it('not configured ⇒ state not_configured, API up, no activation', async () => {

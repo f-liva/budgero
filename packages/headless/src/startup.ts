@@ -12,12 +12,14 @@ import { StateMachine, type ExitCode } from './state.js';
 import { BUNDLED_VERSION } from './version.js';
 import type { FileChain } from './platform/files.js';
 import { AuthFailure, classifyFailure, HeadlessHttp } from './platform/http.js';
+import { recordHalt } from './platform/halts.js';
 import { Ledger } from './platform/ledger.js';
 import { Quarantine } from './platform/quarantine.js';
 import { OutboxStorage } from './platform/queue-storage.js';
 import { installLocalStorageShim } from './platform/storage.js';
 import { installWebSocketShim, type WebSocketShimOptions } from './platform/websocket.js';
 import { buildCoordinator, type CoordinatorCtx, type CoordinatorHttp } from './runtime/coordinator.js';
+import { startApi } from './api/server.js';
 
 export interface ApiServer {
   close(): Promise<void>;
@@ -33,6 +35,13 @@ export interface StartupInfo {
   lastExit?: LastExit;
   serverVersion?: string;
   bundledVersion: string;
+  /** Set once the activation report was accepted: reads open in bootstrapping (stale). */
+  readsOpen?: boolean;
+}
+/** The slice of the coordinator the API reads; absent before step 6. */
+export interface ApiCoordinator {
+  getDatabase?(): unknown;
+  getSyncDiagnostics(): { cursor?: number } | null;
 }
 /** What Task 16's startApi receives; stores are absent in not_configured. */
 export interface ApiCtx {
@@ -45,11 +54,20 @@ export interface ApiCtx {
   ledger?: Ledger;
   quarantine?: Quarantine;
   outbox?: OutboxStorage;
+  applyPhaseLock: Mutex;
+  coordinator: () => ApiCoordinator | undefined;
+  /** Exit through the coordinator (rebuild); before step 6 straight to the supervisor. */
+  exit: (code: ExitCode, reason: string) => void;
+  halt: (reason: HaltReason) => Promise<void>;
 }
 
 export type StartupHttp = CoordinatorHttp & Pick<HeadlessHttp, 'versionLatest' | 'login'>;
 type Built = {
-  coordinator: { halt(reason: string): void; getSyncDiagnostics(): { blobVersion?: number; initialCatchUpSettled: boolean } | null };
+  coordinator: {
+    halt(reason: string): void;
+    getDatabase?(): unknown;
+    getSyncDiagnostics(): { cursor?: number; blobVersion?: number; initialCatchUpSettled: boolean } | null;
+  };
   activate(): Promise<void>;
   rules: { onSocketOpenOrClose(): void };
   haltWith(reason: HaltReason): Promise<void>;
@@ -69,7 +87,7 @@ export const defaultDeps: MainDeps = {
   http: (o) => new HeadlessHttp(o),
   installWebSocketShim,
   buildCoordinator,
-  startApi: async () => ({ close: async () => {} }), // Task 16 plugs in the REST server
+  startApi,
   exit: (code) => process.exit(code),
   now: () => Date.now(),
 };
@@ -277,9 +295,23 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       if (e instanceof ConfigError) return exitNow(1, e.reason, 0);
       throw e;
     }
+    const apiBase = {
+      sm, dir, info, applyPhaseLock,
+      coordinator: () => built?.coordinator,
+      exit: (code: ExitCode, reason: string) => {
+        if (built) built.exit(code, reason);
+        // step 5: no coordinator to rebuild; setImmediate lets the answer already written go out first
+        else if (sm.scheduleExit(code, reason)) setImmediate(() => exitNow(code, reason));
+      },
+      halt: async (reason: HaltReason) => {
+        if (built) return built.haltWith(reason);
+        sm.halt(reason);
+        await recordHalt(dir, reason).catch((e) => log('error', 'halts.log append failed', { reason, err: e }));
+      },
+    };
     if (loaded === 'not_configured') {
       sm.set('not_configured');
-      api = await deps.startApi({ sm, dir, port: DEFAULT_PORT, tokens: [], info });
+      api = await deps.startApi({ ...apiBase, port: DEFAULT_PORT, tokens: [] });
       return;
     }
     config = loaded.config;
@@ -323,7 +355,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       sm.startupDrain = true;
       sm.set('draining', 'startup_drain');
     }
-    api = await deps.startApi({ sm, dir, port: config.port, tokens: loaded.secrets.tokens, config, info, ledger, quarantine, outbox: box });
+    api = await deps.startApi({ ...apiBase, port: config.port, tokens: loaded.secrets.tokens, config, ledger, quarantine, outbox: box });
     // 5. nacked check: admin routes only, no activation, no halts.log entry
     const ids = box.currentIds();
     if (ledger.records().some((r) => r.ops.some((o) => o.state === 'nacked' && ids.has(o.opId)))) {
@@ -379,6 +411,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     scheduleRefresh(session.expiresAt);
     // 9. activate (10 runs inside onSpaceActivated)
     await built.activate();
+    if (!aborted()) info.readsOpen = true; // onSpaceActivated judged the activation without a verdict
     crashAt('before_catchup_settled');
     watchSettled();
   }

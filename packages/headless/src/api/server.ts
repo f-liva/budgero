@@ -1,0 +1,108 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
+import { roleAllows, type Role, type Token } from '../config.js';
+import { log } from '../logging.js';
+import type { ApiCtx, ApiServer } from '../startup.js';
+import { json, NOT_FOUND, NOT_READY, type Kind, type Result, type Route } from './result.js';
+import { adminRoutes } from './routes-admin.js';
+import { readRoutes, readsOpen } from './routes-read.js';
+import { statusRoutes, trackLiveSince } from './routes-status.js';
+
+const ROUTES: Route[] = [...statusRoutes, ...readRoutes, ...adminRoutes];
+const NEED: Record<Exclude<Kind, 'healthz'> | 'write', Role> = { status: 'read', mutation: 'read', read: 'read', write: 'write', admin: 'admin' };
+
+/** Constant-time over every configured token: no early exit, lengths equalised before compare. */
+export function matchToken(header: string | undefined, tokens: Token[]): Token | undefined {
+  const m = /^Bearer ([^\s]+)$/i.exec(header ?? ''); // scheme is case-insensitive (RFC 9110)
+  if (!m) return undefined;
+  const given = Buffer.from(m[1]!);
+  let found: Token | undefined;
+  for (const t of tokens) {
+    const want = Buffer.from(t.token);
+    const len = Math.max(given.length, want.length);
+    const a = Buffer.alloc(len);
+    const b = Buffer.alloc(len);
+    given.copy(a);
+    want.copy(b);
+    const same = timingSafeEqual(a, b) && given.length === want.length;
+    if (same && !found) found = t;
+  }
+  return found;
+}
+
+type Hit = { kind: Kind | 'write'; route?: Route; params: string[] };
+
+function find(method: string, path: string): Hit | undefined {
+  for (const route of ROUTES) {
+    const m = route.path.exec(path);
+    if (!m || route.method !== method) continue;
+    try {
+      return { kind: route.kind, route, params: m.slice(1).map(decodeURIComponent) };
+    } catch {
+      return undefined; // malformed %-escape
+    }
+  }
+  // M1: every write is registered so the §7.3 table is complete; M2 replaces the live cell
+  if (method !== 'GET' && path.startsWith('/v1/') && !path.startsWith('/v1/admin/')) return { kind: 'write', params: [] };
+  return undefined;
+}
+
+/** §7.3: route × state, then auth, then the handler. */
+async function dispatch(ctx: ApiCtx, req: IncomingMessage): Promise<Result> {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const hit = find(req.method ?? 'GET', url.pathname);
+  if (!hit) return NOT_FOUND;
+  const { kind, route, params } = hit;
+  const state = ctx.sm.state;
+  const run = () => route!.handle(ctx, params, url.searchParams);
+  if (kind === 'healthz') return run();
+  if (state === 'not_configured') {
+    if (kind === 'status') return run(); // no auth: there are no tokens yet
+    return kind === 'read' || kind === 'write' ? NOT_READY : NOT_FOUND;
+  }
+  const token = matchToken(req.headers.authorization, ctx.tokens);
+  if (!token) return json(401, { error: 'unauthorized' });
+  if (!roleAllows(token.role, NEED[kind])) return json(403, { error: 'role' });
+  if (kind === 'write') return NOT_READY; // M1: the write gate (8.1) is M2
+  if (kind === 'read' && !readsOpen(ctx)) return NOT_READY;
+  if (kind === 'admin') {
+    if (state === 'shutting_down') return json(503, { error: 'shutting_down' });
+    if (route!.states && !route!.states.includes(state)) return json(409, { error: 'state' });
+  }
+  return run();
+}
+
+function send(res: ServerResponse, r: Result): void {
+  const body = JSON.stringify(r.body);
+  res.writeHead(r.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+export async function startApi(ctx: ApiCtx): Promise<ApiServer & { port: number }> {
+  trackLiveSince(ctx);
+  const server = createServer((req, res) => {
+    req.resume(); // bodies are never read in M1 (nor logged)
+    dispatch(ctx, req).then(
+      (r) => send(res, r),
+      (err) => {
+        log('error', 'api handler failed', { err, route: new URL(req.url ?? '/', 'http://localhost').pathname });
+        send(res, json(500, { error: 'internal' }));
+      },
+    );
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(ctx.port, '0.0.0.0', () => resolve()); // internal Lazycat network
+  });
+  const port = (server.address() as AddressInfo).port;
+  log('info', 'api listening', { port });
+  return {
+    port,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+  };
+}

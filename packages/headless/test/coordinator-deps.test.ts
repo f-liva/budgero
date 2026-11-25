@@ -13,6 +13,9 @@ import { AuthFailure, ServerFailure, TransportFailure } from '../src/platform/ht
 import { buildCoordinator, type CoordinatorHttp } from '../src/runtime/coordinator.js';
 import { rebuild as realRebuild } from '../src/rebuild.js';
 import { configureCrashPoints } from '../src/crash-points.js';
+import { getRuntime } from '../src/platform/global.js';
+import { servicesFor } from '../src/platform/services.js';
+import { executeMutationOp } from '@shared/mutations/op-code-registry';
 import { readExitInfo } from '../src/exit-info.js';
 
 class FakeWebSocket {
@@ -279,6 +282,18 @@ describe('activation through a real RuntimeCoordinator', () => {
     await t.activate();
     expect(t.sm.haltReason).toBeUndefined();
     expect(recompute).toHaveBeenCalledWith(12);
+  });
+
+  it('after activation the op registry runtime is bound: a peer op applies and shows in the shared services', async () => {
+    const t = await setup({ blob: true, bound: { present: true, value: 12 }, state: { version: 1, mutation_version: 20 } });
+    await t.activate();
+    expect(t.sm.haltReason).toBeUndefined();
+    const db = t.coordinator.getDatabase()!;
+    const services = servicesFor(db);
+    expect(getRuntime()!.services()).toBe(services); // one Services object for ops and REST reads
+    const budgetId = await services.budgets.createBudget({ name: 'B', display_currency: 'EUR', badge_icon: 'x', number_format: 'en-US', create_default_categories: false });
+    await executeMutationOp('payees.add', { budgetId, name: 'Esselunga' });
+    expect(services.payees.getPayeeNames(budgetId)).toContain('Esselunga');
   });
 
   it('fresh (blob 404) ⇒ bound undefined even if http still reports an old bound: nothing covered, nothing pruned', async () => {
