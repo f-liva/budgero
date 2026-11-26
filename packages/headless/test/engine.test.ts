@@ -422,9 +422,38 @@ describe('WriteEngine execution', () => {
     await ledger.upsert(r0);
     const r = await engine.execute(req(['a', 'b'], undefined, [true]));
     expect(r.status).toBe(200);
-    expect(r.body).toMatchObject({ reordered: true, results: [null], ops: [{ requery: true }, { state: 'skipped' }] });
+    expect(r.body).toMatchObject({ reordered: true, partial: true, results: [null], ops: [{ requery: true }, { state: 'skipped' }] });
     expect(specs).toHaveLength(0);
     expect(rec()!.ops[1]!.state).toBe('skipped');
+  });
+
+  it('retrying the skipped reordered record again answers identically with no further ledger write', async () => {
+    const r0 = { key: 'key-0000000000000001', bodyHash: bodyHash('POST', '/v1/x', { ops: ['a', 'b'] }), nonce: 'n', base: 1, reordered: true, partial: false, generated: {},
+      ops: [{ opId: 'o1', state: 'acked' as const, version: 5 }, { opId: 'o2', state: 'intent' as const }] };
+    await ledger.upsert(r0);
+    const first = await engine.execute(req(['a', 'b']));
+    expect(first.body).toMatchObject({ reordered: true, partial: true, ops: [{ state: 'acked' }, { state: 'skipped' }] });
+    const spy = vi.spyOn(ledger, 'upsert');
+    const second = await engine.execute(req(['a', 'b']));
+    expect(second).toEqual(first);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('reordered [acked, queued, intent]: intent skipped, then waits on the queued op', async () => {
+    const r0 = { key: 'key-0000000000000001', bodyHash: bodyHash('POST', '/v1/x', { ops: ['a', 'b', 'c'] }), nonce: 'n', base: 1, reordered: true, partial: false, generated: {},
+      ops: [{ opId: 'o1', state: 'acked' as const, version: 5 }, { opId: 'o2', state: 'queued' as const }, { opId: 'o3', state: 'intent' as const }] };
+    await ledger.upsert(r0);
+    let done = false;
+    const p = engine.execute(req(['a', 'b', 'c'])).then((r) => { done = true; return r; });
+    await until(() => rec()?.ops[2]?.state === 'skipped');
+    await new Promise((r) => setTimeout(r, 5));
+    expect(done).toBe(false);
+    expect(specs).toHaveLength(0);
+    verdicts.onMutationAck('o2', 6);
+    await verdicts.onDequeued('o2', 'ack');
+    const r = await p;
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ reordered: true, partial: true, ops: [{ state: 'acked' }, { state: 'acked' }, { state: 'skipped' }] });
   });
 
   it('outbox_blocked: a record with queued ops answers 202 blocked', async () => {

@@ -176,7 +176,7 @@ export class WriteEngine {
   /** The record's answer now: reordered at once, a settled rule answer, else 202 pending (never 200 unacked). */
   private fromRecord(key: string): Result {
     const rec = this.d.ledger.byKey(key)!;
-    if (rec.reordered) return json(200, answerBody(rec));
+    if (rec.reordered) return json(200, answerBody(rec, rec.ops.some((o) => o.state === 'failed' || o.state === 'skipped') ? { partial: true } : {}));
     const d = decide(rec, rec.bodyHash);
     // a drop answers 202 to the request in flight (§7.6); the retry gets the 409
     if (d.kind === 'answer' && d.status !== 409) return json(d.status, d.body);
