@@ -192,6 +192,41 @@ describe('POST /v1/ops/{op}', () => {
     expect((await post(f, 'transactions.delete', GONE)).status).toBe(200);
   });
 
+  /** No coordinator, so no services: the route cannot run ownership or live checks. */
+  async function noServices(state: HeadlessState, seed: (ledger: Ledger) => Promise<void>): Promise<Fixture> {
+    f = await apiFixture({ state, over: { config: { ...CONFIG, readOnly: false } }, seed: ({ ledger }) => seed(ledger) });
+    f.ctx.writes = new WriteEngine({
+      sm: f.ctx.sm, ledger: f.ctx.ledger!, verdicts: new Verdicts({ ledger: f.ctx.ledger!, sm: f.ctx.sm, onReordered: () => {} }),
+      applyPhaseLock: f.ctx.applyPhaseLock, dir: f.ctx.dir, quarantine: { blocking: () => false },
+      diagnostics: () => diag, blobCheckPassed: () => true,
+      run: async (spec) => { specs.push(spec as never); return { result: null }; }, exit: () => {}, halt: async () => {},
+    });
+    return f;
+  }
+
+  it('no services: same key with a different body ⇒ 422 key_reuse, not 503', async () => {
+    const fx = await noServices('live', rec(GONE, 'transactions.delete', 'acked'));
+    const r = await post(fx, 'transactions.delete', { id: 1 });
+    expect(r.status).toBe(422);
+    expect(await r.json()).toEqual({ error: 'key_reuse' });
+  });
+
+  it('outbox_blocked with no services: an intent record goes to the engine ⇒ 202 blocked, nothing executes', async () => {
+    const fx = await noServices('outbox_blocked', rec(GONE, 'transactions.delete', 'intent'));
+    const r = await post(fx, 'transactions.delete', GONE);
+    expect(r.status).toBe(202);
+    expect(await r.json()).toMatchObject({ status: 'blocked' });
+    expect(specs).toHaveLength(0);
+  });
+
+  it('outbox_blocked with no services: a new key goes to the engine ⇒ 503 not_ready, nothing executes', async () => {
+    const fx = await noServices('outbox_blocked', async () => {});
+    const r = await post(fx, 'transactions.delete', GONE);
+    expect(r.status).toBe(503);
+    expect(specs).toHaveLength(0);
+    expect(fx.ctx.ledger!.byKey(KEY)).toBeUndefined();
+  });
+
   it('a reexecute (intent record) still runs ownership', async () => {
     const fx = await setup('live', false, rec(GONE, 'transactions.delete', 'intent'));
     expect((await post(fx, 'transactions.delete', GONE)).status).toBe(422);

@@ -17,14 +17,16 @@ export const CREATE_OPS = ['transactions.add', 'categories.create', 'categoryGro
 type Body = Record<string, unknown>;
 type Build = (params: string[], body: Body, budgetId: number, ctx: ApiCtx) => Plan | Result;
 
-/** Ledger peek, ownership + live checks (only when the request will execute), then the engine. */
+/** Ledger peek (key_reuse first), ownership + live checks (only when the request can execute), then the engine. */
 async function submit(ctx: ApiCtx, key: string, method: string, path: string, body: Body, plan: Plan): Promise<Result> {
   const budgetId = ctx.config!.budgetId;
   // §8.3/§7.3: a retry the record answers must not depend on the current DB (a delete's row is gone)
   const rec = ctx.ledger!.byKey(key);
-  const answerable = rec !== undefined && rec.bodyHash === bodyHash(method, path, body) && decide(rec, rec.bodyHash).kind !== 'reexecute';
+  if (rec !== undefined && rec.bodyHash !== bodyHash(method, path, body)) return json(422, { error: 'key_reuse' }); // needs no DB
+  const answerable = rec !== undefined && decide(rec, rec.bodyHash).kind !== 'reexecute';
   let ops = plan.ops;
-  if (!answerable) {
+  // outbox_blocked never returns to live in-process: nothing can execute, the engine answers (202 blocked / 503)
+  if (!answerable && ctx.sm.state !== 'outbox_blocked') {
     const services = readServices(ctx);
     if (services) {
       const own = (xs: OpCall[]) => { for (const o of xs) assertOwnership(o.op, o.args, services, budgetId); return xs; }; // validated copies
