@@ -332,7 +332,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     sm.set('bootstrapping');
     // 2. tokens: loaded with the config, handed to the API below
     // 3. rebuilds.log
-    await trimHalts(dir); // before any recordHalt can append
+    await trimHalts(dir).catch((e) => log('warn', 'halts.log trim failed', { err: e })); // before any recordHalt can append
     info.lastExit = await readLastExit(dir);
     // 4. ledger reconciliation
     let pending: Set<string> | undefined; // drain tracker, armed after reconciliation

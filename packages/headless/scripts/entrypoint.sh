@@ -86,6 +86,7 @@ count_budget() {
 
 # Keeps rebuilds.log lines from the last 30 days (malformed dropped); rewrites tmp -> fsync -> rename only when a line goes.
 trim_log() {
+  rm -f "$LOG".tmp-* # leftover from a crash mid-trim
   [ -f "$LOG" ] || return 0
   node -e '
     const fs = require("fs"), p = process.argv[1];

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -138,6 +138,14 @@ describe('startup order', () => {
     expect(calls.filter((c) => ['version', 'login', 'activate'].includes(c))).toEqual(['version', 'login', 'activate']);
     await vi.waitFor(() => expect(h.sm.state).toBe('live'));
     expect(fake!.ctx.chains).toHaveLength(4);
+  });
+
+  it('a failing halts.log trim does not stop startup', async () => {
+    await configure();
+    await mkdir(join(dir, 'halts.log')); // readFile -> EISDIR
+    const { h } = await start();
+    await h.ready;
+    await vi.waitFor(() => expect(h.sm.state).toBe('live'));
   });
 
   it('reads open (info.readsOpen) only after an activation without a verdict', async () => {
