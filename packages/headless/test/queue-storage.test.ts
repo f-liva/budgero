@@ -157,4 +157,14 @@ describe('OutboxStorage', () => {
   it('load on a missing file => empty', async () => {
     expect(await new OutboxStorage(dir, hooks).load('s1')).toEqual([]);
   });
+
+  it('after a failed write the next good save reports the id as enqueued again', async () => {
+    const s = new OutboxStorage(dir, hooks);
+    await mkdir(file()); // the rename target is a directory: the write fails
+    await expect(s.save('s1', [m('a')])).rejects.toBeInstanceOf(OutboxWriteError);
+    await rm(file(), { recursive: true });
+    await s.save('s1', [m('a')]);
+    expect(events).toEqual(['enq:a', 'enq:a']);
+    expect((await onDisk())[0]).toMatchObject({ id: 'a' });
+  });
 });

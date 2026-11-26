@@ -8,6 +8,7 @@ import { StateMachine, type ExitCode } from '../src/state.js';
 import { Ledger } from '../src/platform/ledger.js';
 import { OutboxWriteError } from '../src/platform/queue-storage.js';
 import { Verdicts } from '../src/writes/verdict.js';
+import { bodyHash } from '../src/writes/canonical.js';
 import { WriteEngine, type WriteRequest } from '../src/writes/engine.js';
 
 let dir: string;
@@ -368,6 +369,59 @@ describe('WriteEngine execution', () => {
     const r = await retry;
     expect(r.status).toBe(200);
     expect(r.body).not.toHaveProperty('reordered');
+  });
+
+  it('record [acked, intent] retried => only op 2 executed, same opId, new base', async () => {
+    const p = engine.execute(req(['a', 'b']));
+    await until(() => rec()?.ops[1]?.state === 'queued');
+    await ack(0, 11);
+    await ack(1, 12);
+    await p;
+    const r0 = rec()!;
+    r0.ops[1] = { opId: r0.ops[1]!.opId, state: 'intent' };
+    await ledger.upsert(r0);
+    specs = [];
+    diag.cursor = 30;
+    const retry = engine.execute(req(['a', 'b']));
+    await until(() => rec()?.ops[1]?.state === 'queued');
+    expect(specs).toHaveLength(1);
+    expect(specs[0]!.op).toBe('b');
+    expect(specs[0]!.idempotencyKey).toBe(r0.ops[1]!.opId);
+    expect(rec()!.base).toBe(30);
+    await ack(1, 31);
+    expect((await retry).status).toBe(200);
+  });
+
+  it('record [failed, intent] retried => 200 partial, nothing executed', async () => {
+    const r0 = { key: 'key-0000000000000001', bodyHash: bodyHash('POST', '/v1/x', { ops: ['a', 'b'] }), nonce: 'n', base: 1, reordered: false, partial: false, generated: {},
+      ops: [{ opId: 'o1', state: 'acked' as const, version: 2 }, { opId: 'o2', state: 'failed' as const }, { opId: 'o3', state: 'intent' as const }] };
+    await ledger.upsert(r0);
+    const r = await engine.execute(req(['a', 'b']));
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ partial: true });
+    expect(specs).toHaveLength(0);
+  });
+
+  it('crash after intent (no outbox entry) => retry executes op 1 with the same opId', async () => {
+    const r0 = { key: 'key-0000000000000001', bodyHash: bodyHash('POST', '/v1/x', { ops: ['a'] }), nonce: 'n', base: 1, reordered: false, partial: false, generated: {},
+      ops: [{ opId: 'hdl_x', state: 'intent' as const }] };
+    await ledger.upsert(r0);
+    const retry = engine.execute(req(['a']));
+    await until(() => rec()?.ops[0]?.state === 'queued');
+    expect(specs.map((s) => s.idempotencyKey)).toEqual(['hdl_x']);
+    await ack(0, 11);
+    expect((await retry).status).toBe(200);
+  });
+
+  it('reordered record with an intent op is not re-executed: 200 reordered, intent op skipped', async () => {
+    const r0 = { key: 'key-0000000000000001', bodyHash: bodyHash('POST', '/v1/x', { ops: ['a', 'b'] }), nonce: 'n', base: 1, reordered: true, partial: false, generated: {},
+      ops: [{ opId: 'o1', state: 'acked' as const, version: 5, create: true }, { opId: 'o2', state: 'intent' as const }] };
+    await ledger.upsert(r0);
+    const r = await engine.execute(req(['a', 'b'], undefined, [true]));
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ reordered: true, results: [null], ops: [{ requery: true }, { state: 'skipped' }] });
+    expect(specs).toHaveLength(0);
+    expect(rec()!.ops[1]!.state).toBe('skipped');
   });
 
   it('outbox_blocked: a record with queued ops answers 202 blocked', async () => {

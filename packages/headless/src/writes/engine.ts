@@ -54,6 +54,10 @@ export class WriteEngine {
       const release = await this.writeLock.acquire();
       try {
         const rec = this.d.ledger.byKey(req.key);
+        if (rec?.reordered && rec.bodyHash === hash && rec.ops.some((o) => o.state === 'intent')) {
+          for (const o of rec.ops) if (o.state === 'intent') o.state = 'skipped'; // one ledger write
+          await this.d.ledger.upsert(rec).catch((err) => log('error', 'ledger skip write failed', { record: req.key, err }));
+        }
         const d = decide(rec, hash);
         if (d.kind === 'key_reuse') return json(422, { error: 'key_reuse' });
         if (d.kind === 'answer') return json(d.status, d.body);

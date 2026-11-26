@@ -59,10 +59,13 @@ export function decide(rec: LedgerRecord | undefined, hash: string): Decision {
   if (rec.ops.every((o) => acked(o.state))) {
     return { kind: 'answer', status: 200, body: answerBody(rec, rec.partial ? { partial: true } : {}) };
   }
+  // the ops of a reordered request landed out of order: its intent ops are never re-run (the engine marks them skipped)
+  const intent = rec.reordered && has('intent');
   const queued = rec.ops.filter((o) => o.state === 'queued').map((o) => o.opId);
   if (queued.length) return { kind: 'wait', opIds: queued };
-  if (has('failed') || has('skipped')) {
-    return { kind: 'answer', status: 200, body: answerBody(rec, { partial: true }) };
+  if (intent || has('failed') || has('skipped')) {
+    // a reordered record's skipped intent ops never reached the server (§7.5.5): not a partial of its own
+    return { kind: 'answer', status: 200, body: answerBody(rec, has('failed') || !rec.reordered ? { partial: true } : {}) };
   }
   // only acked + intent remain
   return { kind: 'reexecute', fromIndex: rec.ops.findIndex((o) => o.state === 'intent') };

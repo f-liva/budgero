@@ -403,6 +403,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     // 5. nacked check: admin routes only, no activation, no halts.log entry
     const ids = box.currentIds();
     if (ledger.records().some((r) => r.ops.some((o) => o.state === 'nacked' && ids.has(o.opId)))) {
+      nacks.divergent = true; // /v1/status.outbox_divergent
       sm.set('outbox_blocked', 'nack_blocked');
       return;
     }

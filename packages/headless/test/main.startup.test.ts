@@ -328,10 +328,12 @@ describe('outbox and ledger at startup', () => {
   it('ledger nacked op present in outbox ⇒ outbox_blocked and activate never called', async () => {
     const rec = { key: 'k', bodyHash: 'h', nonce: 'n', base: 1, reordered: false, partial: false, generated: {}, ops: [{ opId: 'a', state: 'nacked', entry: m('a') }] };
     await configure(GOOD, { 'outbox.json': [m('a')], 'ledger.json': { records: [rec] } });
-    const { h, http } = await start();
+    const startApi = vi.fn(async () => ({ close: async () => {} }));
+    const { h, http } = await start([], { startApi });
     await h.ready;
     expect(h.sm.state).toBe('outbox_blocked');
     expect(h.sm.reason).toBe('nack_blocked');
+    expect((startApi.mock.calls[0] as unknown as [{ nacks: { divergent: boolean } }])[0].nacks.divergent).toBe(true);
     expect(http.versionLatest).not.toHaveBeenCalled();
     expect(fake).toBeUndefined();
     expect(existsSync(join(dir, 'halts.log'))).toBe(false);

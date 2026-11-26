@@ -64,6 +64,7 @@ export class OutboxStorage implements QueueStorage {
     const ids = new Set(queue.map((e) => e.id));
     // hooks fire synchronously and are awaited before the outbox rename: `queued` precedes it, `acked`
     // lands before the save resolves (§8.1); a rejecting hook leaves the file and the diff untouched
+    // a failed write leaves lastSavedIds stale: a later good save re-reports the id as enqueued (ledger unknown -> queued); the entry is then durable, so that is true
     const pending: Array<Promise<void> | void> = [];
     for (const e of queue) if (!this.lastSavedIds.has(e.id)) pending.push(this.hooks.onEnqueued(e));
     for (const id of this.lastSavedIds) {
