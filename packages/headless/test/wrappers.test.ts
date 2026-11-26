@@ -226,6 +226,15 @@ describe('POST /v1/months/{m}/move', () => {
     expect(executed).toHaveLength(0);
   });
 
+  it('no DB and not live: a new request still ⇒ 503 not_ready before the engine', async () => {
+    const fx = await setup('draining', undefined, false);
+    const r = await move(fx, { from: catA, to: catB, amount: 1 });
+    expect(r.status).toBe(503);
+    expect(await r.json()).toEqual({ error: 'not_ready' });
+    expect(executed).toHaveLength(0);
+    expect(fx.ctx.ledger!.byKey(KEY)).toBeUndefined();
+  });
+
   it('no DB: a new request ⇒ 503 not_ready; a retry the record answers ⇒ its answer (Ruling 3)', async () => {
     const BODY = { from: catA, to: catB, amount: 1 };
     const path = `/v1/months/${M}/move`;

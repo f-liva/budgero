@@ -92,7 +92,7 @@ beforeEach(async () => {
 function build(): WriteEngine {
   const exit = (code: ExitCode, reason: string) => { if (sm.scheduleExit(code, reason)) exits.push([code, reason]); };
   return new WriteEngine({
-    sm, ledger, verdicts, applyPhaseLock, dir,
+    sm, ledger, verdicts, applyPhaseLock, dir, outbox: () => 0,
     quarantine: { blocking: () => blocking },
     diagnostics: () => diag,
     blobCheckPassed: () => blob,
@@ -141,6 +141,26 @@ describe('WriteEngine gate', () => {
 });
 
 describe('WriteEngine execution', () => {
+  it('after_ledger_intent fires once, after the intent record and before any op; outbox size passed', async () => {
+    const { configureCrashPoints } = await import('../src/crash-points.js');
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    configureCrashPoints({ dir, point: 'after_ledger_intent' });
+    engine = new WriteEngine({ ...(engine as any).d, outbox: () => 4 });
+    const p = engine.execute(req(['a']));
+    await until(() => rec()?.ops[0]?.state === 'queued');
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(await (await import('node:fs/promises')).readFile(join(dir, 'exit-info'), 'utf8'))).toMatchObject({ reason: 'crash_at:after_ledger_intent', outbox_size: 4 });
+    await ack(0, 11);
+    await p;
+    configureCrashPoints({ dir });
+  });
+
+  it('zero ops => 422 schema body, no record', async () => {
+    expect(await engine.execute(req([]))).toEqual({ status: 422, body: { error: 'schema', field: 'body' } });
+    expect(rec()).toBeUndefined();
+    expect(specs).toHaveLength(0);
+  });
+
   it('happy path: intent then queued then acked; 200 with result', async () => {
     const p = engine.execute(req(['a']));
     await until(() => rec()?.ops[0]?.state === 'queued' && !applyPhaseLock.held); // released before any ack

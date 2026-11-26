@@ -3,6 +3,7 @@ import { countRebuilds } from '../api/routes-status.js';
 import { json, type Result } from '../api/result.js';
 import type { HaltReason } from '../exit-codes.js';
 import { Mutex } from '../locks.js';
+import { crashAt } from '../crash-points.js';
 import { log } from '../logging.js';
 import type { Ledger, LedgerRecord } from '../platform/ledger.js';
 import { OutboxWriteError } from '../platform/queue-storage.js';
@@ -30,6 +31,8 @@ export interface EngineDeps {
   verdicts: Verdicts;
   applyPhaseLock: Mutex;
   dir: string;
+  /** Current outbox size, for exit-info at a crash point. */
+  outbox?(): number;
   quarantine: { blocking(): boolean };
   diagnostics(): { cursor: number; catchUpInProgress: boolean; pendingCount: number; connected: boolean; receiveIdle: boolean } | null;
   blobCheckPassed(): boolean;
@@ -106,6 +109,7 @@ export class WriteEngine {
   /** Steps 2–5 under the apply-phase lock; `from` is the first 0-based op index to execute. */
   private async apply(req: WriteRequest, hash: string, prev: LedgerRecord | undefined, from: number): Promise<Result> {
     const { sm, ledger, verdicts } = this.d;
+    if (req.ops.length === 0) return json(422, { error: 'schema', field: 'body' }); // a record always has an op; ledger answers came first
     const releaseApply = await this.d.applyPhaseLock.acquire();
     try {
       const closed = this.gate();
@@ -122,6 +126,7 @@ export class WriteEngine {
             ops: req.ops.map((o, i) => ({ opId: opIdFor(nonce, i + 1), state: 'intent' as const, ...(o.create ? { create: true } : {}) })),
           };
       await ledger.upsert(rec);
+      crashAt('after_ledger_intent', this.d.outbox?.());
       const todo = rec.ops.map((o, i) => (i >= from && o.state === 'intent' ? i : -1)).filter((i) => i >= 0);
       verdicts.expect(req.key, base, todo.map((i) => rec.ops[i]!.opId));
 

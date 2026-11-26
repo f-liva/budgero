@@ -1,7 +1,9 @@
 import { writeExitInfo } from './exit-info.js';
 
-// M2 appends its write points here.
-export const CRASH_POINTS = ['snapshot_download', 'create_database', 'before_catchup_settled', 'ws_before_apply'] as const;
+export const CRASH_POINTS = [
+  'snapshot_download', 'create_database', 'before_catchup_settled', 'ws_before_apply',
+  'after_ledger_intent', 'after_ledger_queued_before_rename', 'after_outbox_add_before_send', 'after_send_before_ack', 'in_dequeuing_save',
+] as const;
 export type CrashPoint = (typeof CRASH_POINTS)[number];
 
 let config: { dir: string; point?: CrashPoint } | undefined;
@@ -12,9 +14,9 @@ export function configureCrashPoints(opts: { dir: string; point?: CrashPoint }):
   startedAt = Date.now();
 }
 
-export function crashAt(point: CrashPoint): void {
+export function crashAt(point: CrashPoint, outboxSize = 0): void {
   if (!config || config.point !== point) return;
   // Sync write: process.exit(137) follows immediately, nothing async survives.
-  writeExitInfo(config.dir, { reason: 'crash_at:' + point, outbox_size: 0, uptime_s: Math.round((Date.now() - startedAt) / 1000) });
+  writeExitInfo(config.dir, { reason: 'crash_at:' + point, outbox_size: outboxSize, uptime_s: Math.round((Date.now() - startedAt) / 1000) });
   process.exit(137);
 }

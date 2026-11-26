@@ -25,6 +25,8 @@ export interface WebSocketShimOptions {
   onCloseReason(reason: string, code: number): void;
   onFrameOut(frame: WsMessage): 'send' | 'hold' | 'refuse';
   onFrameIn(frame: WsMessage): void;
+  /** A mutation frame just went on the wire (no ack yet). */
+  onMutationSent?(): void;
 }
 
 interface Held {
@@ -157,6 +159,7 @@ export function installWebSocketShim(opts: WebSocketShimOptions): void {
 
     sendRaw(raw: string): void {
       this.ws.send(raw);
+      if (opts.onMutationSent && (JSON.parse(raw) as WsMessage).type === 'mutation') opts.onMutationSent();
     }
 
     send(data: string): void {

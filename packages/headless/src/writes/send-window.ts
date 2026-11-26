@@ -1,4 +1,5 @@
 import type { WsMessage } from '@budgero/runtime';
+import { crashAt } from '../crash-points.js';
 import { log } from '../logging.js';
 import { releaseHeldFrames } from '../platform/websocket.js';
 
@@ -29,6 +30,7 @@ export class SendWindow {
     const id = frame.id ?? frame.mutationId;
     if (this.latched || id === undefined || id !== this.d.queueOrder()[0]) return 'hold';
     this.sent = id;
+    crashAt('after_outbox_add_before_send', this.d.queueOrder().length);
     return 'send';
   }
 

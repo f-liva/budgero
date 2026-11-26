@@ -31,7 +31,7 @@ async function submit(ctx: ApiCtx, key: string, method: string, path: string, bo
       const own = (xs: OpCall[]) => { for (const o of xs) assertOwnership(o.op, o.args, services, budgetId); return xs; }; // validated copies
       ops = own(ops);
       if (plan.live) ops = own(plan.live(services));
-    } else if (ctx.sm.state === 'live') return NOT_READY;
+    } else return NOT_READY; // live checks need the DB
   }
   const generated: { transferId?: string } = {};
   for (const o of ops) {

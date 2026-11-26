@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { deserializeMutation, type MutationPayload, type QueueStorage } from '@budgero/runtime';
+import { crashAt } from '../crash-points.js';
 import { ConfigError } from '../errors.js';
 import { FileChain, readJsonOrAbsent } from './files.js';
 
@@ -74,6 +75,9 @@ export class OutboxStorage implements QueueStorage {
     // a hook failure (ledger write) is a failure inside outbox.add as much as the rename is (§7.5.6)
     const wrap = (e: unknown) => { throw new OutboxWriteError(e); };
     await Promise.all(pending).catch(wrap);
+    // the ledger already says queued/acked; the file (lastSavedIds) does not yet
+    if (ids.size > this.lastSavedIds.size || [...ids].some((i) => !this.lastSavedIds.has(i))) crashAt('after_ledger_queued_before_rename', this.lastSavedIds.size);
+    if ([...this.lastSavedIds].some((i) => !ids.has(i))) crashAt('in_dequeuing_save', this.lastSavedIds.size);
     await this.chain.write([...this.others, ...queue]).catch(wrap);
     // only after the write: a failed drop must still report 'drop' on the next save
     for (const id of this.lastSavedIds) if (!ids.has(id)) this.pendingDrops.delete(id);

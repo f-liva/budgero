@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { WsMessage } from '@budgero/runtime';
 
 // held frames of a fake socket: releaseHeldFrames sends the ones matching the predicate
@@ -11,6 +14,7 @@ vi.mock('../src/platform/websocket.js', () => ({
 }));
 vi.mock('../src/logging.js', () => ({ log: vi.fn() }));
 
+const { configureCrashPoints } = await import('../src/crash-points.js');
 const { SendWindow } = await import('../src/writes/send-window.js');
 
 const m = (id: string) => ({ type: 'mutation', id }) as WsMessage;
@@ -106,5 +110,21 @@ describe('nacks (§8.2)', () => {
 
   it('empty-id invalid with none outstanding ⇒ last_nack only', () => {
     expect(win().onNack('', 'invalid')).toEqual({ kind: 'last_nack' });
+  });
+});
+
+describe('send window crash point', () => {
+  it('after_outbox_add_before_send fires once when a mutation is released, with the queue size', () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const dir = mkdtempSync(join(tmpdir(), 'sw-'));
+    configureCrashPoints({ dir, point: 'after_outbox_add_before_send' });
+    const w = win();
+    expect(w.onFrameOut(m('b'))).toBe('hold');
+    expect(exit).not.toHaveBeenCalled();
+    expect(w.onFrameOut(m('a'))).toBe('send');
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(join(dir, 'exit-info'), 'utf8')).outbox_size).toBe(2);
+    configureCrashPoints({ dir });
+    vi.restoreAllMocks();
   });
 });

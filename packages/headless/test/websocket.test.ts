@@ -96,6 +96,21 @@ describe('upgrade', () => {
   });
 });
 
+describe('mutation sent', () => {
+  it('onMutationSent fires after a mutation frame is on the wire, not for catch_up_request', async () => {
+    const got: string[] = [];
+    const url = await wsServer((s) => s.on('message', (d) => got.push(d.toString())));
+    const onMutationSent = vi.fn();
+    installWebSocketShim(opts({ onMutationSent }));
+    const s = await connect(url);
+    s.send(JSON.stringify({ type: 'catch_up_request' }));
+    expect(onMutationSent).not.toHaveBeenCalled();
+    s.send(JSON.stringify({ type: 'mutation', id: 'a' }));
+    expect(onMutationSent).toHaveBeenCalledTimes(1);
+    s.close();
+  });
+});
+
 describe('close', () => {
   it('onCloseReason receives reason and code (space_reset)', async () => {
     const url = await wsServer((s) => s.close(4001, 'space_reset'));

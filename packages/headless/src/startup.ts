@@ -280,6 +280,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       built!.rules.onSocketOpenOrClose();
     },
     onFrameOut: (frame) => sendWindow!.onFrameOut(frame),
+    onMutationSent: () => crashAt('after_send_before_ack', outboxSize()),
     onFrameIn: (frame: WsMessage) => {
       if (frame.type === 'mutation_applied' || frame.mutations?.length) crashAt('ws_before_apply');
       // the 77 follows from beforeRestore({reason:'out_of_band'})
@@ -369,7 +370,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     const verdicts = new Verdicts({ ledger, sm, onReordered: () => { sw.closeLatch(); built?.exit(75, 'reordered'); } });
     const quarantine = new Quarantine(dir);
     const writes = new WriteEngine({
-      sm, ledger, verdicts, applyPhaseLock, dir, quarantine,
+      sm, ledger, verdicts, applyPhaseLock, dir, quarantine, outbox: outboxSize,
       diagnostics: () => built?.coordinator.getSyncDiagnostics() ?? null,
       blobCheckPassed: () => blobCheckPassed,
       run: (spec, onPrepared) => built!.executeMutation(spec, onPrepared),

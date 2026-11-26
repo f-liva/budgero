@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { MutationPayload } from '@budgero/runtime';
+import { configureCrashPoints } from '../src/crash-points.js';
 import { OutboxStorage, OutboxRejectedError, OutboxWriteError } from '../src/platform/queue-storage.js';
 
 let dir: string;
@@ -166,5 +167,40 @@ describe('OutboxStorage', () => {
     await s.save('s1', [m('a')]);
     expect(events).toEqual(['enq:a', 'enq:a']);
     expect((await onDisk())[0]).toMatchObject({ id: 'a' });
+  });
+});
+
+describe('OutboxStorage crash points', () => {
+  afterEach(() => { configureCrashPoints({ dir }); vi.restoreAllMocks(); });
+  const crash = async (point: 'after_ledger_queued_before_rename' | 'in_dequeuing_save', run: (s: OutboxStorage) => Promise<void>) => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const s = new OutboxStorage(dir, hooks);
+    await s.save('s1', [m('a')]);
+    events.length = 0;
+    configureCrashPoints({ dir, point });
+    const before = await readFile(file(), 'utf8');
+    let atCrash = '';
+    exit.mockImplementation((() => { atCrash = events.join(','); return undefined; }) as never);
+    await run(s);
+    return { exit, atCrash, before, info: JSON.parse(await readFile(join(dir, 'exit-info'), 'utf8')) };
+  };
+
+  it('after_ledger_queued_before_rename: once, after the queued hook, file unchanged, outbox size on disk', async () => {
+    const r = await crash('after_ledger_queued_before_rename', (s) => s.save('s1', [m('a'), m('b')]));
+    expect(r.exit).toHaveBeenCalledTimes(1);
+    expect(r.atCrash).toBe('enq:b');
+    expect(r.info).toMatchObject({ reason: 'crash_at:after_ledger_queued_before_rename', outbox_size: 1 });
+  });
+
+  it('after_ledger_queued_before_rename does not fire on a dequeuing save', async () => {
+    const r = await crash('after_ledger_queued_before_rename', (s) => s.save('s1', []).catch(() => undefined)).catch(() => undefined);
+    expect(r).toBeUndefined(); // no exit-info was written
+  });
+
+  it('in_dequeuing_save: once, after the dequeue hook, before the rename', async () => {
+    const r = await crash('in_dequeuing_save', (s) => s.save('s1', []));
+    expect(r.exit).toHaveBeenCalledTimes(1);
+    expect(r.atCrash).toBe('deq:a:ack');
+    expect(r.info).toMatchObject({ reason: 'crash_at:in_dequeuing_save', outbox_size: 1 });
   });
 });
