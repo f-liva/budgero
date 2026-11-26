@@ -33,7 +33,7 @@ export interface Fixture {
   ctx: ApiCtx;
   exits: Array<[number, string]>;
   halts: string[];
-  req(method: string, path: string, token?: string, signal?: AbortSignal): Promise<Response>;
+  req(method: string, path: string, token?: string, signal?: AbortSignal, init?: { headers?: Record<string, string>; body?: string }): Promise<Response>;
   close(): Promise<void>;
 }
 
@@ -71,8 +71,8 @@ export async function apiFixture(opts: {
     ctx,
     exits,
     halts,
-    req: (method, path, token, signal) =>
-      fetch(`http://127.0.0.1:${server.port}${path}`, { method, signal, headers: token ? { authorization: `Bearer ${token}` } : {} }),
+    req: (method, path, token, signal, init) =>
+      fetch(`http://127.0.0.1:${server.port}${path}`, { method, signal, body: init?.body, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...init?.headers } }),
     close: async () => {
       await server.close();
       await rm(dir, { recursive: true, force: true });

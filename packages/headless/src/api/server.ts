@@ -7,10 +7,11 @@ import type { ApiCtx, ApiServer } from '../startup.js';
 import { json, NOT_FOUND, NOT_READY, type Kind, type Result, type Route } from './result.js';
 import { adminRoutes } from './routes-admin.js';
 import { readRoutes, readsOpen } from './routes-read.js';
+import { writeRoutes } from './routes-write.js';
 import { statusRoutes, trackLiveSince } from './routes-status.js';
 
-const ROUTES: Route[] = [...statusRoutes, ...readRoutes, ...adminRoutes];
-const NEED: Record<Exclude<Kind, 'healthz'> | 'write', Role> = { status: 'read', mutation: 'read', read: 'read', write: 'write', admin: 'admin' };
+const ROUTES: Route[] = [...statusRoutes, ...readRoutes, ...adminRoutes, ...writeRoutes];
+const NEED: Record<Exclude<Kind, 'healthz'>, Role> = { status: 'read', mutation: 'read', read: 'read', write: 'write', admin: 'admin' };
 
 /** Constant-time over every configured token: no early exit, lengths equalised before compare. */
 export function matchToken(header: string | undefined, tokens: Token[]): Token | undefined {
@@ -31,7 +32,7 @@ export function matchToken(header: string | undefined, tokens: Token[]): Token |
   return found;
 }
 
-type Hit = { kind: Kind | 'write'; route?: Route; params: string[] };
+type Hit = { kind: Kind; route?: Route; params: string[] };
 
 function find(method: string, path: string): Hit | undefined {
   for (const route of ROUTES) {
@@ -43,7 +44,7 @@ function find(method: string, path: string): Hit | undefined {
       return undefined; // malformed %-escape
     }
   }
-  // M1: every write is registered so the §7.3 table is complete; M2 replaces the live cell
+  // writes without a route yet still answer by the §7.3 table
   if (method !== 'GET' && path.startsWith('/v1/') && !path.startsWith('/v1/admin/')) return { kind: 'write', params: [] };
   return undefined;
 }
@@ -55,7 +56,7 @@ async function dispatch(ctx: ApiCtx, req: IncomingMessage): Promise<Result> {
   if (!hit) return NOT_FOUND;
   const { kind, route, params } = hit;
   const state = ctx.sm.state;
-  const run = () => route!.handle(ctx, params, url.searchParams);
+  const run = () => route!.handle(ctx, params, url.searchParams, req);
   if (kind === 'healthz') return run();
   if (state === 'not_configured') {
     if (kind === 'status') return run(); // no auth: there are no tokens yet
@@ -64,7 +65,7 @@ async function dispatch(ctx: ApiCtx, req: IncomingMessage): Promise<Result> {
   const token = matchToken(req.headers.authorization, ctx.tokens);
   if (!token) return json(401, { error: 'unauthorized' });
   if (!roleAllows(token.role, NEED[kind])) return json(403, { error: 'role' });
-  if (kind === 'write') return NOT_READY; // M1: the write gate (8.1) is M2
+  if (kind === 'write' && !route) return NOT_READY;
   if (kind === 'read' && !readsOpen(ctx)) return NOT_READY;
   if (kind === 'admin') {
     if (state === 'shutting_down') return json(503, { error: 'shutting_down' });
@@ -83,8 +84,8 @@ function send(res: ServerResponse, r: Result): void {
 export async function startApi(ctx: ApiCtx): Promise<ApiServer & { port: number }> {
   trackLiveSince(ctx);
   const server = createServer((req, res) => {
-    req.resume(); // bodies are never read in M1 (nor logged)
-    dispatch(ctx, req).then(
+    // bodies are read only by write handlers (never logged); resume discards whatever is left
+    dispatch(ctx, req).finally(() => req.resume()).then(
       (r) => send(res, r),
       (err) => {
         log('error', 'api handler failed', { err, route: new URL(req.url ?? '/', 'http://localhost').pathname });

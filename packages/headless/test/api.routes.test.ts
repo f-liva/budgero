@@ -68,9 +68,9 @@ describe('§7.3 route × state table', () => {
     expect((await (await f.req('GET', '/v1/accounts', READ)).json()).stale).toBe(false);
   });
 
-  it('every write method under /v1/ answers 503 not_ready in M1', async () => {
+  it('every write method without a route yet answers 503 not_ready', async () => {
     f = await seeded('live');
-    for (const [m, p] of [['PATCH', '/v1/transactions/1'], ['DELETE', '/v1/transactions/1'], ['PUT', '/v1/months/2026-11/categories/1/assigned'], ['POST', '/v1/ops/transactions.add']]) {
+    for (const [m, p] of [['PATCH', '/v1/transactions/1'], ['DELETE', '/v1/transactions/1'], ['PUT', '/v1/months/2026-11/categories/1/assigned']]) {
       const res = await f.req(m!, p!, WRITE);
       expect(res.status).toBe(503);
       expect(await res.json()).toEqual({ error: 'not_ready' });
