@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import type { MutationPayload } from '@budgero/runtime';
+import { OutboxStorage } from '../src/platform/queue-storage.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StateMachine } from '../src/state.js';
@@ -21,6 +24,7 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
+const entry = (id: string) => ({ id, baseVersion: 0, op: 'transactions.add', args: {}, timestamp: new Date(), spaceId: 'space' }) as MutationPayload;
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 function deferred() {
@@ -135,6 +139,48 @@ describe('RestoreRules — failure episode', () => {
     await tick();
     expect(t.sm.haltReason).toBe('durable_write_failed');
     expect(t.sm.scheduled).toBeNull();
+  });
+
+  it('implicit-ack echo whose dequeue save fails ⇒ halted durable_write_failed, no failures entry, no episode, entry kept', async () => {
+    const t = setup();
+    const outbox = new OutboxStorage(dir, {
+      onEnqueued() {}, onClear() {},
+      onDequeued: async () => { throw new Error('ledger EIO'); },
+      onDurableFailure: async () => { t.sm.halt('durable_write_failed'); },
+    });
+    await outbox.save('space', [entry('hdl_own')]);
+    // the transport's apply catch: our own mutation echoed back, ackMutation's save rejects inside onRemoteMutation
+    try {
+      await outbox.save('space', []);
+    } catch (e) {
+      await t.rules.onRemoteApplyFailed({ id: 'hdl_own', version: 9 }, e, 'catch_up', 8, false);
+      t.rules.onQuarantined({ id: 'hdl_own', version: 9 }, e);
+    }
+    await tick();
+    expect(t.sm.haltReason).toBe('durable_write_failed');
+    expect(t.sm.episode).toBeNull();
+    expect(t.quarantine.failures.seed().size).toBe(0);
+    expect(t.quarantine.entries()).toEqual([]);
+    expect(existsSync(join(dir, 'failures.json'))).toBe(false);
+    expect(existsSync(join(dir, 'quarantine.json'))).toBe(false);
+    const onDisk = JSON.parse(await readFile(join(dir, 'outbox.json'), 'utf8')) as Array<{ id: string }>;
+    expect(onDisk.map((x) => x.id)).toEqual(['hdl_own']);
+  });
+
+  it('after a halt, onRemoteApplyFailed and onQuarantined write nothing and change no state', async () => {
+    const t = setup();
+    t.sm.halt('durable_write_failed');
+    const upsert = vi.spyOn(t.quarantine.failures, 'upsert');
+    const qUpsert = vi.spyOn(t.quarantine, 'upsert');
+    await t.rules.onRemoteApplyFailed(m, err, 'catch_up', 8, false);
+    await t.rules.onRemoteApplyFailed(m, err, 'catch_up', 8, true);
+    t.rules.onQuarantined(m, err);
+    await tick();
+    expect(upsert).not.toHaveBeenCalled();
+    expect(qUpsert).not.toHaveBeenCalled();
+    expect(t.sm.episode).toBeNull();
+    expect(t.sm.state).toBe('halted');
+    expect(existsSync(join(dir, 'halts.log'))).toBe(false);
   });
 
   it('applyDirty at onopen ⇒ 77', async () => {

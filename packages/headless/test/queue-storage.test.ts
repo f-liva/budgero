@@ -113,6 +113,37 @@ describe('OutboxStorage', () => {
     expect(events).toEqual(['enq:a']);
   });
 
+  it('a failing dequeue save calls onDurableFailure before rejecting; the entry stays on disk', async () => {
+    const order: string[] = [];
+    const s = new OutboxStorage(dir, {
+      ...hooks,
+      onDequeued: async () => { throw new Error('ledger EIO'); },
+      onDurableFailure: async () => { order.push('halt'); },
+    });
+    await s.save('s1', [m('a')]);
+    const err = await s.save('s1', []).catch((e: unknown) => { order.push('rejected'); return e; });
+    expect(err).toBeInstanceOf(OutboxWriteError);
+    expect(order).toEqual(['halt', 'rejected']);
+    expect((await onDisk()).map((e) => e.id)).toEqual(['a']);
+  });
+
+  it('a failing dequeue rename also calls onDurableFailure', async () => {
+    const onDurableFailure = vi.fn();
+    const s = new OutboxStorage(dir, { ...hooks, onDurableFailure });
+    await s.save('s1', [m('a')]);
+    vi.spyOn(s.chain, 'write').mockRejectedValueOnce(new Error('ENOSPC'));
+    await expect(s.save('s1', [])).rejects.toBeInstanceOf(OutboxWriteError);
+    expect(onDurableFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('a failing enqueue save does not call onDurableFailure (the engine handles OutboxWriteError)', async () => {
+    const onDurableFailure = vi.fn();
+    const s = new OutboxStorage(dir, { ...hooks, onDurableFailure });
+    vi.spyOn(s.chain, 'write').mockRejectedValueOnce(new Error('ENOSPC'));
+    await expect(s.save('s1', [m('a')])).rejects.toBeInstanceOf(OutboxWriteError);
+    expect(onDurableFailure).not.toHaveBeenCalled();
+  });
+
   it('load on a truncated file rejects config:outbox.json', async () => {
     await writeFile(file(), '[{"id":"a",');
     await expect(new OutboxStorage(dir, hooks).load('s1')).rejects.toMatchObject({ reason: 'config:outbox.json' });

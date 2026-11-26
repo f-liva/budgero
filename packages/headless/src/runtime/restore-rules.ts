@@ -55,6 +55,7 @@ export class RestoreRules {
 
   async onRemoteApplyFailed(m: Mutation, _err: unknown, _path: 'live' | 'catch_up', preceding: number, willQuarantine: boolean): Promise<void> {
     const { sm } = this.d;
+    if (sm.haltReason !== undefined) return; // halted (e.g. our own echo's dequeue save failed): nothing to record
     const tainted = this.tainted();
     if (willQuarantine) this.quarantining = { key: keyOf(m), op: m.op };
     else {
@@ -70,6 +71,7 @@ export class RestoreRules {
   }
 
   onQuarantined(m: Mutation, err: unknown): void {
+    if (this.d.sm.haltReason !== undefined) return;
     const key = keyOf(m);
     const op = m.op ?? (this.quarantining?.key === key ? this.quarantining.op : undefined);
     this.quarantining = undefined;

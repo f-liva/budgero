@@ -363,6 +363,10 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
         return verdict;
       },
       onClear: () => void built?.haltWith('queue_cleared'),
+      onDurableFailure: (err) => {
+        log('error', 'outbox dequeue save failed', { err });
+        return apiBase.halt('durable_write_failed');
+      },
     });
     outbox = box;
     const ledger = new Ledger(dir, (id) => box.currentIds().has(id));

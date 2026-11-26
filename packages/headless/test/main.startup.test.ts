@@ -374,6 +374,20 @@ describe('outbox and ledger at startup', () => {
     expect(calls).toContain('exit:75:drain_complete');
   });
 
+  it('a failing dequeue save (ledger write) halts durable_write_failed before rejecting; the entry stays in outbox.json', async () => {
+    const rec = { key: 'k', bodyHash: 'h', nonce: 'n', base: 1, reordered: false, partial: false, generated: {}, ops: [{ opId: 'a', state: 'queued', entry: m('a') }] };
+    await configure(GOOD, { 'outbox.json': [m('a')], 'ledger.json': { records: [rec] } });
+    const { h } = await start();
+    await h.ready;
+    vi.spyOn(fake!.ctx.writes!.ledger, 'upsert').mockRejectedValue(new Error('EIO'));
+    let haltedAtReject = '';
+    await fake!.ctx.outbox.save(SPACE, []).catch(() => { haltedAtReject = String(h.sm.haltReason); });
+    expect(haltedAtReject).toBe('durable_write_failed');
+    expect(calls).toContain('haltWith:durable_write_failed');
+    const outbox = JSON.parse(await readFile(join(dir, 'outbox.json'), 'utf8')) as Array<{ id: string }>;
+    expect(outbox.map((e) => e.id)).toEqual(['a']);
+  });
+
   it('readOnly + outbox ⇒ exit 1 outbox_in_readonly', async () => {
     await configure({ ...GOOD, readOnly: true }, { 'outbox.json': [m('a')] });
     const { h, http } = await start();

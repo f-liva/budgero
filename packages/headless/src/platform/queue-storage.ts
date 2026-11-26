@@ -23,6 +23,8 @@ export interface OutboxHooks {
   onEnqueued(entry: MutationPayload): Promise<void> | void;
   onDequeued(id: string, cause: 'ack' | 'drop'): Promise<void> | void;
   onClear(): void;
+  /** A failed save that removes entries (an ack or a drop): awaited before the rejection (halts durable_write_failed). */
+  onDurableFailure?(err: unknown): Promise<void> | void;
 }
 
 /** Durable outbox (`outbox.json`) that reports enqueue/dequeue to the ledger before each rename. */
@@ -73,11 +75,16 @@ export class OutboxStorage implements QueueStorage {
       pending.push(this.hooks.onDequeued(id, this.pendingDrops.has(id) ? 'drop' : 'ack'));
     }
     // a hook failure (ledger write) is a failure inside outbox.add as much as the rename is (§7.5.6)
-    const wrap = (e: unknown) => { throw new OutboxWriteError(e); };
+    // a failed dequeue must not reach upstream as a remote apply failure (our own echo): halt first, entry stays on disk
+    const removes = [...this.lastSavedIds].some((i) => !ids.has(i));
+    const wrap = async (e: unknown): Promise<never> => {
+      if (removes) await this.hooks.onDurableFailure?.(e);
+      throw new OutboxWriteError(e);
+    };
     await Promise.all(pending).catch(wrap);
     // the ledger already says queued/acked; the file (lastSavedIds) does not yet
     if (ids.size > this.lastSavedIds.size || [...ids].some((i) => !this.lastSavedIds.has(i))) crashAt('after_ledger_queued_before_rename', this.lastSavedIds.size);
-    if ([...this.lastSavedIds].some((i) => !ids.has(i))) crashAt('in_dequeuing_save', this.lastSavedIds.size);
+    if (removes) crashAt('in_dequeuing_save', this.lastSavedIds.size);
     await this.chain.write([...this.others, ...queue]).catch(wrap);
     // only after the write: a failed drop must still report 'drop' on the next save
     for (const id of this.lastSavedIds) if (!ids.has(id)) this.pendingDrops.delete(id);
