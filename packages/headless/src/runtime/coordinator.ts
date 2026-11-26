@@ -19,9 +19,11 @@ import { setHeadlessRuntime } from '../platform/global.js';
 import { countHalts, recordHalt } from '../platform/halts.js';
 import { classifyFailure, throwingUploadBlob, type HeadlessHttp } from '../platform/http.js';
 import type { Quarantine } from '../platform/quarantine.js';
+import type { Ledger } from '../platform/ledger.js';
 import type { OutboxStorage } from '../platform/queue-storage.js';
 import { servicesFor } from '../platform/services.js';
 import { buildWebSocketUrl } from '../platform/websocket.js';
+import type { NackStatus, SendWindow } from '../writes/send-window.js';
 import { RestoreRules } from './restore-rules.js';
 
 export type CoordinatorHttp = Pick<
@@ -41,6 +43,8 @@ export interface CoordinatorCtx {
   outbox: OutboxStorage;
   /** Records the server version of an own ack (Verdicts); awaited by the runtime before the dequeue save. */
   onMutationAck?(id: string, version: number): void;
+  /** Nack handling (§8.2); absent ⇒ nacks are only logged by the runtime. */
+  writes?: { window: SendWindow; ledger: Ledger; status: NackStatus };
   quarantine: Quarantine;
   chains: FileChain[];
   startedAt: number;
@@ -90,6 +94,23 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
       coordinator.halt('retry_bootstrap');
       exit(78, 'retry_bootstrap');
     } else void haltWith('bootstrap_failed:download');
+  };
+
+  // §8.2: a blocking nack stops the sweep and parks the process in outbox_blocked, with no halts.log entry
+  const onMutationNacked = (id: string, code: string): void => {
+    const w = ctx.writes;
+    if (!w) return;
+    const action = w.window.onNack(id, code);
+    if (action === 'ignore') return;
+    const target = action.kind === 'block' ? action.id : id;
+    w.status.last = { id: target, code, at: new Date().toISOString() };
+    if (action.kind === 'version_mismatch') return void haltWith('version_mismatch'); // entry kept, ledger queued
+    if (action.kind !== 'block') return; // transient: ledger stays queued, upstream resends
+    log('error', 'blocking nack: outbox blocked', { mutationId: target, code });
+    w.status.divergent = true;
+    coordinator.halt('nack_blocked');
+    sm.set('outbox_blocked', 'nack_blocked'); // ignored if an exit is already scheduled: step 5 blocks on restart
+    void w.ledger.setOpState(target, { state: 'nacked' }).catch((e) => log('error', 'ledger nacked write failed', { mutationId: target, err: e }));
   };
 
   const rules = new RestoreRules({
@@ -144,6 +165,7 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
     spaceKeySource: { spaceId: ctx.spaceId, key: ctx.spaceKey },
     queueStorage: ctx.outbox,
     onMutationAck: ctx.onMutationAck,
+    onMutationNacked,
     allowUpload: () => false,
     uploadBlob: throwingUploadBlob,
     hasLocalDatabase: async () => false,

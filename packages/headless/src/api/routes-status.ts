@@ -72,8 +72,8 @@ export async function statusBody(ctx: ApiCtx) {
     stale: sm.state !== 'live',
     cursor: ctx.coordinator()?.getSyncDiagnostics()?.cursor ?? null,
     outbox_size: ctx.outbox?.currentIds().size ?? 0,
-    outbox_divergent: false, // M2 (nacks)
-    last_nack: null, // M2 (nacks)
+    outbox_divergent: ctx.nacks?.divergent ?? false,
+    last_nack: ctx.nacks?.last ?? null,
     rebuilds_24h: rebuilds,
     restores_24h: restores,
     live_since: liveSince.get(ctx) ?? null,

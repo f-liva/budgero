@@ -54,6 +54,15 @@ describe('§7.3 route × state table', () => {
     expect((await res.json()).stale).toBe(true);
   });
 
+  it('/v1/status nack fields: defaults, then the live values', async () => {
+    f = await seeded('live');
+    expect(await (await f.req('GET', '/v1/status', ADMIN)).json()).toMatchObject({ last_nack: null, outbox_divergent: false });
+    await f.close();
+    const nacks = { last: { id: 'hdl_x', code: 'invalid', at: '2026-11-26T10:00:00.000Z' }, divergent: true };
+    f = await apiFixture({ state: 'outbox_blocked', db, over: { nacks } });
+    expect(await (await f.req('GET', '/v1/status', ADMIN)).json()).toMatchObject({ last_nack: nacks.last, outbox_divergent: true });
+  });
+
   it('reads in live are not stale', async () => {
     f = await seeded('live');
     expect((await (await f.req('GET', '/v1/accounts', READ)).json()).stale).toBe(false);

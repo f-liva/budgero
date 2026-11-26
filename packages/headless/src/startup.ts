@@ -18,6 +18,7 @@ import { Ledger } from './platform/ledger.js';
 import { Quarantine } from './platform/quarantine.js';
 import { OutboxStorage } from './platform/queue-storage.js';
 import { Verdicts } from './writes/verdict.js';
+import { SendWindow, type NackStatus } from './writes/send-window.js';
 import { installLocalStorageShim } from './platform/storage.js';
 import { installWebSocketShim, type WebSocketShimOptions } from './platform/websocket.js';
 import { buildCoordinator, type CoordinatorCtx, type CoordinatorHttp } from './runtime/coordinator.js';
@@ -56,6 +57,8 @@ export interface ApiCtx {
   ledger?: Ledger;
   quarantine?: Quarantine;
   outbox?: OutboxStorage;
+  /** `last_nack` / `outbox_divergent` for /v1/status. */
+  nacks?: NackStatus;
   applyPhaseLock: Mutex;
   coordinator: () => ApiCoordinator | undefined;
   /** Exit through the coordinator (rebuild); before step 6 straight to the supervisor. */
@@ -157,6 +160,8 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
   const { dir } = args;
   const info: StartupInfo = { bundledVersion: BUNDLED_VERSION };
   const chains: FileChain[] = [];
+  const nacks: NackStatus = { last: null, divergent: false };
+  let sendWindow: SendWindow | undefined;
   let outbox: OutboxStorage | undefined;
   let built: Built | undefined;
   let api: ApiServer | undefined;
@@ -270,7 +275,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       else if (reason === 'member_removed' || reason === 'blocked') void halt('access_denied');
       built!.rules.onSocketOpenOrClose();
     },
-    onFrameOut: () => 'send', // M1: the send window and latch come with writes (M2)
+    onFrameOut: (frame) => sendWindow!.onFrameOut(frame),
     onFrameIn: (frame: WsMessage) => {
       if (frame.type === 'mutation_applied' || frame.mutations?.length) crashAt('ws_before_apply');
       // the 77 follows from beforeRestore({reason:'out_of_band'})
@@ -309,7 +314,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       throw e;
     }
     const apiBase = {
-      sm, dir, info, applyPhaseLock, bench: args.bench,
+      sm, dir, info, nacks, applyPhaseLock, bench: args.bench,
       coordinator: () => built?.coordinator,
       exit: (code: ExitCode, reason: string) => {
         if (built) built.exit(code, reason);
@@ -344,6 +349,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       },
       onDequeued: (id, cause) => {
         const verdict = verdicts.onDequeued(id, cause); // in-memory part runs synchronously
+        sendWindow?.onDequeued(); // the new head goes out (the outbox order is already updated)
         if (pending?.delete(id) && pending.size === 0 && sm.startupDrain) {
           built?.exit(75, 'drain_complete'); // idempotent: scheduleExit accepts only the first
         }
@@ -353,8 +359,10 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     });
     outbox = box;
     const ledger = new Ledger(dir, (id) => box.currentIds().has(id));
-    // shortcut: onReordered only logs (in Verdicts); latch close and exit 75 are wired by the write engine
-    const verdicts = new Verdicts({ ledger, sm, onReordered: () => {} });
+    const sw = new SendWindow({ queueOrder: () => box.queueOrder(), readOnly: config.readOnly });
+    sendWindow = sw;
+    // shortcut: no exit 75 after `reordered` yet (Task 11); the latch holds every mutation frame until exit
+    const verdicts = new Verdicts({ ledger, sm, onReordered: () => sw.closeLatch() });
     const quarantine = new Quarantine(dir);
     chains.push(box.chain, ledger.chain, quarantine.chain, quarantine.failuresChain);
     try {
@@ -403,6 +411,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       getToken: async () => token,
       outbox: box,
       onMutationAck: (id, version) => verdicts.onMutationAck(id, version),
+      writes: { window: sw, ledger, status: nacks },
       quarantine,
       chains,
       startedAt,

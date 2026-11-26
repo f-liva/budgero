@@ -85,6 +85,11 @@ export class OutboxStorage implements QueueStorage {
     await this.write(this.spaceId ?? '', this.latest.filter((e) => !drop.has(e.id)));
   }
 
+  /** Ids of the last queue handed to save, in queue order (the send window's order). */
+  queueOrder(): string[] {
+    return this.latest.map((e) => e.id);
+  }
+
   currentIds(): Set<string> {
     return new Set(this.lastSavedIds);
   }

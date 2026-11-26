@@ -13,6 +13,7 @@ import type { WebSocketShimOptions } from '../src/platform/websocket.js';
 import { buildCoordinator as realBuildCoordinator, type CoordinatorCtx } from '../src/runtime/coordinator.js';
 import { crashAt } from '../src/crash-points.js';
 import type { StateMachine } from '../src/state.js';
+import type { ApiCtx } from '../src/startup.js';
 
 class FakeWebSocket {
   static OPEN = 1;
@@ -482,12 +483,37 @@ describe('websocket wiring', () => {
     expect(fake!.rules.onSocketOpenOrClose).toHaveBeenCalled();
   });
 
-  it('outbound mutation frames are sent (M1), shim is read-only per config', async () => {
+  it('outbound frames go through the send window; shim is read-only per config', async () => {
     await configure({ ...GOOD, readOnly: true });
     const { h } = await start();
     await h.ready;
     expect(ws.readOnly).toBe(true);
-    expect(ws.onFrameOut({ type: 'mutation' } as WsMessage)).toBe('send');
+    expect(ws.onFrameOut({ type: 'mutation', id: 'x' } as WsMessage)).toBe('refuse');
+    expect(ws.onFrameOut({ type: 'catch_up_request' } as WsMessage)).toBe('send');
+  });
+
+  it('send window: only the outbox head is sent; the coordinator gets the nack wiring', async () => {
+    await configure();
+    const { h } = await start();
+    await h.ready;
+    expect(ws.onFrameOut({ type: 'mutation', id: 'x' } as WsMessage)).toBe('hold'); // empty outbox: not the head
+    await fake!.ctx.outbox.save(SPACE, [m('x'), m('y')]);
+    expect(ws.onFrameOut({ type: 'mutation', id: 'y' } as WsMessage)).toBe('hold');
+    expect(ws.onFrameOut({ type: 'mutation', id: 'x' } as WsMessage)).toBe('send');
+    expect(fake!.ctx.writes?.window.outstanding()).toBe('x');
+  });
+
+  it('a reordered dequeue closes the latch: the next head is held', async () => {
+    await configure();
+    let api: ApiCtx | undefined;
+    const { h } = await start([], { startApi: async (c) => { api = c; return { close: async () => {} }; } });
+    await h.ready;
+    await api!.ledger!.upsert({ key: 'k', bodyHash: 'h', nonce: 'n', base: 0, reordered: false, partial: false, generated: {},
+      ops: [{ opId: 'x', state: 'queued' }, { opId: 'y', state: 'queued' }] } as never);
+    await fake!.ctx.outbox.save(SPACE, [m('x'), m('y')]);
+    await fake!.ctx.outbox.save(SPACE, [m('y')]); // x dequeued with no recorded ack version ⇒ reordered
+    expect(api!.ledger!.byOpId('y')?.reordered).toBe(true);
+    expect(ws.onFrameOut({ type: 'mutation', id: 'y' } as WsMessage)).toBe('hold');
   });
 });
 
