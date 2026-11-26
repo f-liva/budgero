@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { OP_POLICY } from '../src/api/op-policy.js';
-import { SCHEMAS, SchemaError, validateArgs } from '../src/writes/schemas.js';
+import { SCHEMAS, SchemaError, shapeOf, validateArgs, type RefKind } from '../src/writes/schemas.js';
 
 const ctx = { budgetId: 7 };
 const v = (op: string, args: unknown) => validateArgs(op, args, ctx);
@@ -177,5 +177,150 @@ describe('validateArgs', () => {
     expect(missing).toEqual([]);
     const extra = Object.keys(SCHEMAS).filter((op) => !OP_POLICY.allowed.includes(op) && !OP_POLICY.destructive.includes(op));
     expect(extra).toEqual([]);
+  });
+});
+
+/** One rejecting row per argument guard named in spec §9 (§12.2: "every argument guard has a rejecting test"). */
+describe('argument-guard completeness (spec §9)', () => {
+  const LEG = { accountId: 1, date: '2026-11-26', outflow: 1 };
+  const DEST = { accountId: 2, date: '2026-11-26', inflow: 1 };
+  const TWO_LEGS = { source: LEG, destination: DEST };
+  const rows: Array<{ guard: string; op: string; args: unknown; field: string }> = [
+    // always rejected keys
+    ...ALWAYS.map((k) => ({ guard: `always-rejected ${k}`, op: 'transactions.add', args: { ...ADD, [k]: 1 }, field: k })),
+    // create ops reject a caller id
+    { guard: 'create id: transactions.add', op: 'transactions.add', args: { ...ADD, id: 5 }, field: 'id' },
+    { guard: 'create id: categories.create', op: 'categories.create', args: { parentId: 1, name: 'c', id: 5 }, field: 'id' },
+    { guard: 'create id: categoryGroups.create', op: 'categoryGroups.create', args: { name: 'g', id: 5 }, field: 'id' },
+    { guard: 'create id: accounts.create', op: 'accounts.create', args: { name: 'a', type: 'checking', currency: 'EUR', id: 5 }, field: 'id' },
+    { guard: 'create id: recurring.create input.id', op: 'recurring.create', args: { input: { accountId: 1, name: 'r', amount: 1, direction: 'outflow', id: 5 } }, field: 'input.id' },
+    { guard: 'create id: addTransfer source.id', op: 'transactions.addTransfer', args: { source: { ...LEG, id: 5 }, destination: DEST }, field: 'source.id' },
+    { guard: 'create id: addTransfer destination.id', op: 'transactions.addTransfer', args: { source: LEG, destination: { ...DEST, id: 5 } }, field: 'destination.id' },
+    // transferId
+    { guard: 'add non-empty transferId', op: 'transactions.add', args: { ...ADD, transferId: 'tr-1' }, field: 'transferId' },
+    { guard: 'addTransfer transferId is generated', op: 'transactions.addTransfer', args: { ...TWO_LEGS, transferId: 'x' }, field: 'transferId' },
+    // updateColumn column / values
+    { guard: 'updateColumn cleared column', op: 'transactions.updateColumn', args: { id: 1, columnName: 'cleared', newValue: true }, field: 'columnName' },
+    { guard: 'updateColumn column outside the allowlist', op: 'transactions.updateColumn', args: { id: 1, columnName: 'accountid', newValue: 2 }, field: 'columnName' },
+    { guard: 'updateColumn missing column', op: 'transactions.updateColumn', args: { id: 1, newValue: 2 }, field: 'columnName' },
+    { guard: 'updateColumn non-integer id-column value', op: 'transactions.updateColumn', args: { id: 1, columnName: 'categoryid', newValue: '3' }, field: 'newValue' },
+    { guard: 'updateColumn non-positive id-column value', op: 'transactions.updateColumn', args: { id: 1, columnName: 'categoryid', newValue: 0 }, field: 'newValue' },
+    { guard: 'updateColumn fractional amount value', op: 'transactions.updateColumn', args: { id: 1, columnName: 'outflowconverted', newValue: 1.5 }, field: 'newValue' },
+    { guard: 'updateColumn bad date value', op: 'transactions.updateColumn', args: { id: 1, columnName: 'date', newValue: '2026-02-30' }, field: 'newValue' },
+    { guard: 'updateColumn extra key', op: 'transactions.updateColumn', args: { id: 1, columnName: 'memo', newValue: 'x', exchangeRateOverride: 2 }, field: 'exchangeRateOverride' },
+    // saveSplits keys
+    ...['exactAmount'].map((k) => ({ guard: `saveSplits ${k}`, op: 'transactions.saveSplits', args: { transactionId: 1, [k]: {} }, field: k })),
+    ...['CategoryID', 'PairID', 'pair_id', 'inflow_original', 'outflow_original', 'order_index'].map((k) => ({
+      guard: `saveSplits line ${k}`, op: 'transactions.saveSplits', args: { transactionId: 1, splits: [{ category_id: 2, outflow: 1, [k]: 1 }] }, field: `splits.0.${k}`,
+    })),
+    // accounts.update: name only
+    ...['type', 'currency', 'metadata', 'onBudget', 'linked_category_id', 'cc_payment_category_id', 'debt_total', 'paid_so_far'].map((k) => ({
+      guard: `accounts.update ${k}`, op: 'accounts.update', args: { id: 1, name: 'n', [k]: 1 }, field: k,
+    })),
+    // setCleared arity
+    { guard: 'setCleared two ids', op: 'transactions.setCleared', args: { ids: [1, 2], cleared: true }, field: 'ids' },
+    { guard: 'setCleared no ids', op: 'transactions.setCleared', args: { ids: [], cleared: true }, field: 'ids' },
+    // rules mode
+    { guard: 'rules.create continuous', op: 'rules.create', args: { input: { name: 'r', conditions: [], actions: [], mode: 'continuous' } }, field: 'input.mode' },
+    { guard: 'rules.create mode omitted', op: 'rules.create', args: { input: { name: 'r', conditions: [], actions: [] } }, field: 'input.mode' },
+    { guard: 'rules.update continuous', op: 'rules.update', args: { id: 1, patch: { mode: 'continuous' } }, field: 'patch.mode' },
+    // rules.execute bounds
+    { guard: 'rules.execute empty transactionIds', op: 'rules.execute', args: { ruleId: 1, options: { transactionIds: [] } }, field: 'options.transactionIds' },
+    { guard: 'rules.execute 501 transactionIds', op: 'rules.execute', args: { ruleId: 1, options: { transactionIds: Array.from({ length: 501 }, (_, i) => i + 1) } }, field: 'options.transactionIds' },
+    { guard: 'rules.execute no options', op: 'rules.execute', args: { ruleId: 1 }, field: 'options' },
+    { guard: 'rules.execute continuous trigger', op: 'rules.execute', args: { ruleId: 1, options: { transactionIds: [1], trigger: 'continuous' } }, field: 'options.trigger' },
+    // misc closed-set guards
+    { guard: 'payees.rename newPayeeId', op: 'payees.rename', args: { oldName: 'a', newName: 'b', newPayeeId: 3 }, field: 'newPayeeId' },
+    { guard: 'unknown key', op: 'transactions.add', args: { ...ADD, bogus: 1 }, field: 'bogus' },
+    { guard: 'unlisted op', op: 'transactions.import', args: {}, field: 'op' },
+  ];
+
+  // Ownership: every id reference is a positive integer here; its budget is checked in ownership.test.ts per kind.
+  const refs: Array<[RefKind, string, unknown, string]> = [
+    ['tx', 'transactions.delete', { id: 0 }, 'id'],
+    ['account', 'accounts.setArchived', { id: 0, archived: true }, 'id'],
+    ['category', 'categories.updateName', { id: 0, name: 'n' }, 'id'],
+    ['group', 'categoryGroups.update', { id: 0, name: 'n' }, 'id'],
+    ['label', 'transactions.add', { ...ADD, labelId: 0 }, 'labelId'],
+    ['recurring', 'recurring.update', { id: 0, patch: {} }, 'id'],
+    ['rule', 'rules.execute', { ruleId: 0, options: { transactionIds: [1] } }, 'ruleId'],
+    ['budget', 'budgets.delete', { id: 0 }, 'id'],
+  ];
+  rows.push(...refs.map(([k, op, args, f]) => ({ guard: `id reference kind ${k}`, op, args, field: f })));
+  rows.push(
+    { guard: 'ref parentId', op: 'categories.create', args: { parentId: 0, name: 'c' }, field: 'parentId' },
+    { guard: 'ref newGroupId', op: 'categories.moveToNewGroup', args: { categoryId: 1, newGroupId: 0 }, field: 'newGroupId' },
+    { guard: 'ref transactionId', op: 'transactions.saveSplits', args: { transactionId: 0 }, field: 'transactionId' },
+    { guard: 'ref source.accountId', op: 'transactions.addTransfer', args: { source: { ...LEG, accountId: 0 }, destination: DEST }, field: 'source.accountId' },
+    { guard: 'ref destination.accountId', op: 'transactions.addTransfer', args: { source: LEG, destination: { ...DEST, accountId: 0 } }, field: 'destination.accountId' },
+    { guard: 'ref toAccountId', op: 'recurring.create', args: { input: { accountId: 1, toAccountId: 0, name: 'r', amount: 1, direction: 'outflow' } }, field: 'input.toAccountId' },
+    { guard: 'ref recurring patch.categoryId', op: 'recurring.update', args: { id: 1, patch: { categoryId: 0 } }, field: 'patch.categoryId' },
+    { guard: 'ref split categoryId', op: 'transactions.add', args: { ...ADD, splits: [{ categoryId: 0, outflow: 1 }] }, field: 'splits.0.categoryId' },
+    { guard: 'ref split transferAccountId', op: 'transactions.add', args: { ...ADD, splits: [{ transferAccountId: 0, outflow: 1 }] }, field: 'splits.0.transferAccountId' },
+    { guard: 'ref updateColumn newValue', op: 'transactions.updateColumn', args: { id: 1, columnName: 'categoryid', newValue: 0 }, field: 'newValue' },
+    { guard: 'ref rule action payload id', op: 'rules.create', args: { input: { name: 'r', mode: 'one_time', conditions: [], actions: [{ type: 'category.set', payload: { categoryId: 0 } }] } }, field: 'input.actions.0.payload.categoryId' },
+  );
+
+  it.each(rows)('$guard ($op) ⇒ schema $field', ({ op, args, field: f }) => {
+    expect(field(op, args)).toBe(f);
+  });
+
+  it('every ownership reference kind has a row', () => {
+    const kinds: RefKind[] = ['tx', 'account', 'category', 'group', 'label', 'recurring', 'rule', 'budget'];
+    expect(refs.map((r) => r[0]).sort()).toEqual([...kinds].sort());
+  });
+});
+
+// Hand-written from each op's execute/prepare in op-code-registry/domains/* at the pin (spec §9). A key the schema
+// accepts that the op does not read would be a silently ignored (or worse, misapplied) argument.
+const TX_ADD_READS = ['accountId', 'budgetId', 'categoryId', 'cleared', 'date', 'id', 'inflow', 'labelId', 'memo', 'outflow', 'payee', 'splits', 'time', 'transferId'];
+const READS: Record<string, string[]> = {
+  'transactions.add': TX_ADD_READS,
+  'transactions.addTransfer': ['budgetId', 'destination', 'source', 'time', 'transferId'],
+  'transactions.updateColumn': ['columnName', 'id', 'newValue'],
+  'transactions.delete': ['id'],
+  'transactions.setCleared': ['cleared', 'ids'],
+  'transactions.saveSplits': ['amount', 'splits', 'transactionId'],
+  'monthlyBudgets.upsertAssignment': ['amount', 'budgetId', 'categoryId', 'month'],
+  'categories.create': ['budgetId', 'fundingPriority', 'name', 'note', 'parentId'],
+  'categories.updateName': ['id', 'name'],
+  'categoryGroups.create': ['budgetId', 'name'],
+  'categoryGroups.update': ['id', 'name'],
+  'categories.moveToNewGroup': ['categoryId', 'newGroupId'],
+  'accounts.create': ['balance', 'budgetId', 'currency', 'initialBalanceDate', 'metadata', 'name', 'onBudget', 'type'],
+  'accounts.update': ['currency', 'id', 'name', 'type'],
+  'accounts.setArchived': ['archived', 'id'],
+  'payees.add': ['budgetId', 'name'],
+  'recurring.create': ['input'],
+  'recurring.update': ['id', 'patch'],
+  'budgets.delete': ['id'],
+  'accounts.delete': ['budgetId', 'id'],
+  'transactions.deleteBatch': ['ids'],
+  'transactions.batchEdit': ['edits'],
+  'transactions.reassign': ['newCategoryId', 'oldCategoryId'],
+  'transactions.reconcile': ['accountId', 'reconcileDate'],
+  'transactions.deleteByRef': ['messageId'],
+  'payees.rename': ['budgetId', 'newName', 'oldName'],
+  'payees.deleteMany': ['budgetId', 'names'],
+  'payees.removeUnused': ['budgetId', 'ids'],
+  'categories.deleteAndReassign': ['id', 'reassignTo'],
+  'categoryGroups.delete': ['id'],
+  'categoryGroups.deleteAndReassign': ['id', 'reassignTo'],
+  'monthlyBudgets.batchUpsertAssignments': ['assignments'],
+  'rules.create': ['input'],
+  'rules.update': ['id', 'patch'],
+  'rules.execute': ['options', 'ruleId'],
+};
+
+describe('accepted keys ⊆ keys the op reads', () => {
+  it('READS covers exactly the SCHEMAS ops', () => {
+    expect(Object.keys(READS).sort()).toEqual(Object.keys(SCHEMAS).sort());
+  });
+
+  it.each(Object.keys(READS))('%s', (op) => {
+    // updateColumn's shape depends on the column; any allowed one has the same top-level keys.
+    const shape = shapeOf(op, { columnName: 'memo' });
+    const accepted = Object.keys(shape).map((k) => k.replace(/!$/, ''));
+    expect(accepted.filter((k) => !READS[op]!.includes(k))).toEqual([]);
   });
 });
