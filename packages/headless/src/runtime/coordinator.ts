@@ -39,6 +39,8 @@ export interface CoordinatorCtx {
   http: CoordinatorHttp;
   getToken(): Promise<string | null>;
   outbox: OutboxStorage;
+  /** Records the server version of an own ack (Verdicts); awaited by the runtime before the dequeue save. */
+  onMutationAck?(id: string, version: number): void;
   quarantine: Quarantine;
   chains: FileChain[];
   startedAt: number;
@@ -141,6 +143,7 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
   const deps: RuntimeCoordinatorDeps = {
     spaceKeySource: { spaceId: ctx.spaceId, key: ctx.spaceKey },
     queueStorage: ctx.outbox,
+    onMutationAck: ctx.onMutationAck,
     allowUpload: () => false,
     uploadBlob: throwingUploadBlob,
     hasLocalDatabase: async () => false,

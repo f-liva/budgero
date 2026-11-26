@@ -17,6 +17,7 @@ import { recordHalt, trimHalts } from './platform/halts.js';
 import { Ledger } from './platform/ledger.js';
 import { Quarantine } from './platform/quarantine.js';
 import { OutboxStorage } from './platform/queue-storage.js';
+import { Verdicts } from './writes/verdict.js';
 import { installLocalStorageShim } from './platform/storage.js';
 import { installWebSocketShim, type WebSocketShimOptions } from './platform/websocket.js';
 import { buildCoordinator, type CoordinatorCtx, type CoordinatorHttp } from './runtime/coordinator.js';
@@ -337,15 +338,23 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     // 4. ledger reconciliation
     let pending: Set<string> | undefined; // drain tracker, armed after reconciliation
     const box: OutboxStorage = new OutboxStorage(dir, {
-      onEnqueued: (e) => void pending?.add(e.id),
-      onDequeued: (id) => {
-        if (!pending?.delete(id) || pending.size > 0 || !sm.startupDrain) return;
-        built?.exit(75, 'drain_complete'); // idempotent: scheduleExit accepts only the first
+      onEnqueued: (e) => {
+        pending?.add(e.id);
+        return verdicts.onEnqueued(e);
+      },
+      onDequeued: (id, cause) => {
+        const verdict = verdicts.onDequeued(id, cause); // in-memory part runs synchronously
+        if (pending?.delete(id) && pending.size === 0 && sm.startupDrain) {
+          built?.exit(75, 'drain_complete'); // idempotent: scheduleExit accepts only the first
+        }
+        return verdict;
       },
       onClear: () => void built?.haltWith('queue_cleared'),
     });
     outbox = box;
     const ledger = new Ledger(dir, (id) => box.currentIds().has(id));
+    // shortcut: onReordered only logs (in Verdicts); latch close and exit 75 are wired by the write engine
+    const verdicts = new Verdicts({ ledger, sm, onReordered: () => {} });
     const quarantine = new Quarantine(dir);
     chains.push(box.chain, ledger.chain, quarantine.chain, quarantine.failuresChain);
     try {
@@ -357,6 +366,8 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
         const drop = new Set(remove);
         await box.save(spaceId, [...entries.filter((e) => !drop.has(e.id)), ...append]);
       }
+      // Drain rule (§7.5.5): ops in the outbox now dequeue during the startup drain, with no verdict
+      for (const id of box.currentIds()) if (ledger.byOpId(id)) await ledger.setOpState(id, { drained: true });
       await ledger.save();
       if (box.currentIds().size === 0) await quarantine.dropTainted();
     } catch (e) {
@@ -391,6 +402,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       http,
       getToken: async () => token,
       outbox: box,
+      onMutationAck: (id, version) => verdicts.onMutationAck(id, version),
       quarantine,
       chains,
       startedAt,

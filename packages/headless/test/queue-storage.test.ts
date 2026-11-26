@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdir, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,9 +8,9 @@ import { OutboxStorage, OutboxRejectedError } from '../src/platform/queue-storag
 let dir: string;
 let events: string[];
 const hooks = {
-  onEnqueued: (e: MutationPayload) => events.push(`enq:${e.id}`),
-  onDequeued: (id: string, cause: 'ack' | 'drop') => events.push(`deq:${id}:${cause}`),
-  onClear: () => events.push('clear'),
+  onEnqueued: (e: MutationPayload) => void events.push(`enq:${e.id}`),
+  onDequeued: (id: string, cause: 'ack' | 'drop') => void events.push(`deq:${id}:${cause}`),
+  onClear: () => void events.push('clear'),
 };
 const m = (id: string, spaceId = 's1'): MutationPayload => ({
   id, baseVersion: 1, v: 2, op: 'noop', args: {}, timestamp: new Date('2026-11-01T00:00:00Z'), spaceId,
@@ -116,6 +116,30 @@ describe('OutboxStorage', () => {
     await s.save('s1', [m('a')]);
     expect(events).toEqual([]);
     expect((await onDisk()).map((e) => e.id).sort()).toEqual(['a', 'x']);
+  });
+
+  it('onEnqueued promise resolves before the outbox file is renamed (spy on chain.write order)', async () => {
+    const s = new OutboxStorage(dir, {
+      ...hooks,
+      onEnqueued: async (e) => { await new Promise((r) => setTimeout(r, 20)); events.push(`enq-done:${e.id}`); },
+      onDequeued: async (id) => { await new Promise((r) => setTimeout(r, 10)); events.push(`deq-done:${id}`); },
+    });
+    const write = s.chain.write.bind(s.chain);
+    vi.spyOn(s.chain, 'write').mockImplementation(async (json) => { events.push('chain.write'); return write(json); });
+    await s.save('s1', [m('a')]);
+    await s.save('s1', [m('b')]);
+    expect(events).toEqual(['enq-done:a', 'chain.write', 'deq-done:a', 'enq-done:b', 'chain.write']); // hooks run concurrently, write after both
+  });
+
+  it('a rejecting hook makes save reject and the outbox file is untouched', async () => {
+    let fail = false;
+    const s = new OutboxStorage(dir, { ...hooks, onDequeued: async () => { if (fail) throw new Error('ledger down'); } });
+    await s.save('s1', [m('a')]);
+    const before = await readFile(file(), 'utf8');
+    fail = true;
+    await expect(s.save('s1', [])).rejects.toThrow('ledger down');
+    expect(await readFile(file(), 'utf8')).toBe(before);
+    expect([...s.currentIds()]).toEqual(['a']); // the dequeue is reported again on the next save
   });
 
   it('load on a missing file => empty', async () => {

@@ -346,6 +346,21 @@ describe('outbox and ledger at startup', () => {
     expect(h.sm.startupDrain).toBe(true);
   });
 
+  it('ops present at step 4 are marked drained; their dequeue is a plain ack', async () => {
+    const op = (opId: string, state: string) => ({ opId, state, entry: m(opId) });
+    const rec = { key: 'k', bodyHash: 'h', nonce: 'n', base: 1, reordered: false, partial: false, generated: {}, ops: [op('a', 'queued'), op('b', 'queued'), op('c', 'intent')] };
+    await configure(GOOD, { 'outbox.json': [m('a')], 'ledger.json': { records: [rec] } }); // b appended by reconcile
+    const { h } = await start();
+    await h.ready;
+    const ledger = async () => (JSON.parse(await readFile(join(dir, 'ledger.json'), 'utf8')) as { records: typeof rec[] }).records[0];
+    expect((await ledger()).ops.map((o) => (o as { drained?: boolean }).drained)).toEqual([true, true, undefined]);
+    await fake!.ctx.outbox.save(SPACE, []); // implicit acks, no recorded version
+    const after = await ledger();
+    expect(after.reordered).toBe(false);
+    expect(after.ops.map((o) => o.state)).toEqual(['acked', 'acked', 'intent']);
+    expect(calls).toContain('exit:75:drain_complete');
+  });
+
   it('readOnly + outbox ⇒ exit 1 outbox_in_readonly', async () => {
     await configure({ ...GOOD, readOnly: true }, { 'outbox.json': [m('a')] });
     const { h, http } = await start();

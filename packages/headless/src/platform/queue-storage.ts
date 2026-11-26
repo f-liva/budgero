@@ -11,8 +11,8 @@ export class OutboxRejectedError extends Error {
 }
 
 export interface OutboxHooks {
-  onEnqueued(entry: MutationPayload): void;
-  onDequeued(id: string, cause: 'ack' | 'drop'): void;
+  onEnqueued(entry: MutationPayload): Promise<void> | void;
+  onDequeued(id: string, cause: 'ack' | 'drop'): Promise<void> | void;
   onClear(): void;
 }
 
@@ -54,12 +54,15 @@ export class OutboxStorage implements QueueStorage {
     this.spaceId = spaceId;
     this.latest = [...queue];
     const ids = new Set(queue.map((e) => e.id));
-    // hooks fire synchronously so the ledger write they issue is queued before the outbox rename (§8.1)
-    for (const e of queue) if (!this.lastSavedIds.has(e.id)) this.hooks.onEnqueued(e);
+    // hooks fire synchronously and are awaited before the outbox rename: `queued` precedes it, `acked`
+    // lands before the save resolves (§8.1); a rejecting hook leaves the file and the diff untouched
+    const pending: Array<Promise<void> | void> = [];
+    for (const e of queue) if (!this.lastSavedIds.has(e.id)) pending.push(this.hooks.onEnqueued(e));
     for (const id of this.lastSavedIds) {
       if (ids.has(id)) continue;
-      this.hooks.onDequeued(id, this.pendingDrops.has(id) ? 'drop' : 'ack');
+      pending.push(this.hooks.onDequeued(id, this.pendingDrops.has(id) ? 'drop' : 'ack'));
     }
+    await Promise.all(pending);
     await this.chain.write([...this.others, ...queue]);
     // only after the write: a failed drop must still report 'drop' on the next save
     for (const id of this.lastSavedIds) if (!ids.has(id)) this.pendingDrops.delete(id);

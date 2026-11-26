@@ -14,6 +14,7 @@ export interface LedgerOp {
   result?: unknown;
   version?: number;
   create?: boolean; // set by the write engine: lets decide() flag requery on reordered creates
+  requery?: true; // set by the verdict on a reordered create: its row id names another row elsewhere
 }
 
 export interface LedgerRecord {
