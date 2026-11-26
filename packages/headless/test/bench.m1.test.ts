@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { BENCH_LABEL, createSpace, Proxy, runHeadless, startServer, BENCH_TOKENS, type BenchServer, type BenchSpace, type HeadlessHandle, type LogLine } from '../bench/index.js';
+import { createSpace, Proxy, runHeadless, startServer, BENCH_TOKENS, type BenchServer, type BenchSpace, type HeadlessHandle, type LogLine } from '../bench/index.js';
 import { CRASH_POINTS } from '../src/crash-points.js';
 import {
   api, benchDir, blobHeaders, databaseState, DUMP_OPTS, dumpDb, expectSameDump, headlessDb, historyIds, injectMutation,
@@ -23,6 +23,8 @@ const HAS_BUSYBOX = (() => {
     return false;
   }
 })();
+// the read-path points; the write points need a write and are bench.m2 scenario 2
+const READ_POINTS = CRASH_POINTS.filter((p) => ['snapshot_download', 'create_database', 'before_catchup_settled', 'ws_before_apply'].includes(p));
 const STUB = `sh ${fileURLToPath(new URL('../scripts/stub-worker.sh', import.meta.url))}`;
 const ALLOWED = [
   'POST /api/v1/auth/local/login', 'GET /api/v1/profile', 'GET /api/v1/budget-spaces', 'HEAD /api/v1/health',
@@ -102,10 +104,7 @@ describe.skipIf(!process.env.HEADLESS_BENCH).sequential('milestone 1 bench (spec
     await Promise.allSettled(handles.map((h) => h.stop()));
     await space?.peer.stop();
     await Promise.allSettled(proxies.map((p) => p.stop()));
-    await server?.stop();
-    try {
-      execFileSync('sh', ['-c', `docker ps -q -f label=${BENCH_LABEL} | xargs -r docker stop`], { stdio: 'pipe' });
-    } catch { /* best effort */ }
+    await server?.stop(); // only our own container: a label-wide sweep would stop the other bench file's server when both run
     await Promise.allSettled(dirs.map((d) => rm(d, { recursive: true, force: true })));
     console.log('[bench m1] timings', JSON.stringify(timings));
   }, 120_000);
@@ -161,7 +160,7 @@ describe.skipIf(!process.env.HEADLESS_BENCH).sequential('milestone 1 bench (spec
   };
 
   describe.sequential('4. every crash point ends live with equal dumpDb', () => {
-    it.each([...CRASH_POINTS])('%s', async (point) => {
+    it.each(READ_POINTS)('%s', async (point) => {
       // a peer write the next start must catch up (no upload: it comes from the log, so ws_before_apply fires too)
       await peerTx(`Crash ${point}`);
       await space.peer.waitSynced();
@@ -527,11 +526,22 @@ describe.skipIf(!process.env.HEADLESS_BENCH).sequential('milestone 1 bench (spec
     polling = false;
     await poller;
     expect(codes(await h6.rebuildsLog()).slice(-1)).toEqual([77]);
+    // every transition is logged by the worker: from the quarantine's draining to the rebuild exit, none leaves draining
+    // (the poller alone can miss a window shorter than its 20 ms period under load)
+    const lines = h6.output().split('\n').flatMap((l) => { try { return [JSON.parse(l) as { msg?: string; to?: string; reason?: string }]; } catch { return []; } });
+    const qi = lines.findIndex((l) => l.msg === 'state change' && l.reason === 'quarantine');
+    const xi = lines.findIndex((l, i) => i > qi && l.msg === 'rebuild exit');
+    expect(qi, 'no quarantine state change in the worker log').toBeGreaterThanOrEqual(0);
+    expect(xi).toBeGreaterThan(qi);
+    expect(lines.slice(qi, xi).filter((l) => l.msg === 'state change').map((l) => l.to)).toEqual(
+      lines.slice(qi, xi).filter((l) => l.msg === 'state change').map(() => 'draining'),
+    );
     const first = obs.filter((o) => o.last === 'term'); // the worker that quarantined (its last exit: the 143)
     const from = first.findIndex((o) => o.q > 0);
-    expect(from, `no observation between onQuarantined and the exit: ${JSON.stringify(obs.slice(-30))}`).toBeGreaterThanOrEqual(0);
-    expect(first.slice(from).map((o) => o.state)).toEqual(first.slice(from).map(() => 'draining'));
-    expect(first[from]!.reason).toBe('quarantine');
+    if (from >= 0) {
+      expect(first.slice(from).map((o) => o.state)).toEqual(first.slice(from).map(() => 'draining'));
+      expect(first[from]!.reason).toBe('quarantine');
+    }
     await h6.stop();
   }, 180_000);
 

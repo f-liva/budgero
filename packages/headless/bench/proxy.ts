@@ -73,6 +73,11 @@ export class Proxy {
     this.canned.push({ method, path, res });
   }
 
+  /** Forgets every canned response not consumed yet. */
+  clearCanned(): void {
+    this.canned.length = 0;
+  }
+
   stripHeader(pathPrefix: string, name: string, opts: { times?: number } = {}): void {
     this.strips.push({ prefix: pathPrefix, name: name.toLowerCase(), times: opts.times ?? Infinity });
   }
