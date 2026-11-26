@@ -42,7 +42,7 @@ export interface EngineDeps {
   halt(reason: HaltReason): Promise<void>;
 }
 
-type InFlight = { key: string; landed: string[]; settle(r: Result | 'all'): void };
+type InFlight = { key: string; executed: boolean; landed: string[]; settle(r: Result | 'all'): void };
 
 /** §8.1: one write request at a time, from the idempotency ledger to the answer. */
 export class WriteEngine {
@@ -85,7 +85,7 @@ export class WriteEngine {
 
   /** §7.6 rebuild: answer every request still waiting on dequeues at once. */
   async answerInFlight(): Promise<void> {
-    for (const f of [...this.inFlight]) f.settle(this.fromRecord(f.key));
+    for (const f of [...this.inFlight]) f.settle(this.fromRecord(f.key, f.executed));
     // shortcut: one macrotask lets the server write the answer before the exit; upgrade to a flush ack from
     // the HTTP layer if responses are ever streamed
     await new Promise((r) => setImmediate(r));
@@ -102,9 +102,9 @@ export class WriteEngine {
    */
   private track(key: string, opIds: string[], executed: boolean): Promise<Result | 'all'> {
     return new Promise((resolve) => {
-      const f: InFlight = { key, landed: executed ? opIds : [], settle: (r) => { this.inFlight.delete(f); resolve(r); } };
+      const f: InFlight = { key, executed, landed: executed ? opIds : [], settle: (r) => { this.inFlight.delete(f); resolve(r); } };
       this.inFlight.add(f);
-      void this.d.verdicts.waitDequeued(opIds, WAIT_MS).then((o) => f.settle(o === 'all' ? 'all' : this.fromRecord(key)));
+      void this.d.verdicts.waitDequeued(opIds, WAIT_MS, executed).then((o) => f.settle(o === 'all' ? 'all' : this.fromRecord(key, executed)));
     });
   }
 
@@ -166,7 +166,7 @@ export class WriteEngine {
       }
       // armed before the apply-phase lock is released, so a rebuild waiting on it finds this request
       // returned, not awaited: the finally releases the apply-phase lock now, not after the dequeue wait
-      return this.track(req.key, landed, true).then((r) => (r === 'all' ? this.fromRecord(req.key) : r));
+      return this.track(req.key, landed, true).then((r) => (r === 'all' ? this.fromRecord(req.key, true) : r));
     } finally {
       releaseApply();
     }
@@ -182,10 +182,14 @@ export class WriteEngine {
     return json(503, { error: (g?.pendingCount ?? 0) > 0 ? 'pending' : blocking ? 'quarantine_pending' : 'not_ready' });
   }
 
-  /** The record's answer now: reordered at once, a settled rule answer, else 202 pending (never 200 unacked). */
-  private fromRecord(key: string): Result {
+  /**
+   * The record's answer now: reordered at once for the request that executed the ops (§8.1.5), a settled
+   * rule answer, else 202 pending (never 200 unacked). A retry of a reordered record still waiting on
+   * queued ops follows §8.3.
+   */
+  private fromRecord(key: string, executed: boolean): Result {
     const rec = this.d.ledger.byKey(key)!;
-    if (rec.reordered) return json(200, answerBody(rec, rec.ops.some((o) => o.state === 'failed' || o.state === 'skipped') ? { partial: true } : {}));
+    if (rec.reordered && (executed || !rec.ops.some((o) => o.state === 'queued' || o.state === 'intent'))) return json(200, answerBody(rec, rec.ops.some((o) => o.state === 'failed' || o.state === 'skipped') ? { partial: true } : {}));
     const d = decide(rec, rec.bodyHash);
     // a drop answers 202 to the request in flight (§7.6); the retry gets the 409
     if (d.kind === 'answer' && d.status !== 409) return json(d.status, d.body);

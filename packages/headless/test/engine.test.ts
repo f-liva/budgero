@@ -492,6 +492,20 @@ describe('WriteEngine execution', () => {
     expect(r.body).toMatchObject({ reordered: true, partial: true, ops: [{ state: 'acked' }, { state: 'acked' }, { state: 'skipped' }] });
   });
 
+  it('a retry of a reordered record with a queued op is answered by answerInFlight: 202 pending, never 200', async () => {
+    const r0 = { key: 'key-0000000000000001', bodyHash: bodyHash('POST', '/v1/x', { ops: ['a', 'b'] }), nonce: 'n', base: 1, reordered: true, partial: false, generated: {},
+      ops: [{ opId: 'o1', state: 'acked' as const, version: 5 }, { opId: 'o2', state: 'queued' as const }] };
+    await ledger.upsert(r0);
+    let done = false;
+    const retry = engine.execute(req(['a', 'b'])).then((r) => { done = true; return r; });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(done).toBe(false); // §8.3: the queued op is waited on, not answered 200 at once
+    sm.set('draining', 'blob_newer');
+    sm.scheduleExit(77, 'blob_newer');
+    await engine.answerInFlight();
+    expect(await retry).toMatchObject({ status: 202, body: { status: 'pending', reordered: true, ops: [{ state: 'acked' }, { state: 'queued' }] } });
+  });
+
   it('outbox_blocked: a record with queued ops answers 202 blocked', async () => {
     vi.useFakeTimers();
     const p = engine.execute(req(['a']));

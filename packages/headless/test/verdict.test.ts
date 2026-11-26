@@ -179,4 +179,13 @@ describe('Verdicts', () => {
     expect(await w).toBe('reordered');
     expect(await v.waitDequeued(['a', 'b'], 5_000)).toBe('reordered'); // already reordered
   });
+
+  it('waitDequeued(stopOnReordered=false) keeps waiting on the queued ops of a reordered record', async () => {
+    await ledger.upsert({ ...rec('k', [{ opId: 'a', state: 'acked', version: 13 }, { opId: 'b' }]), reordered: true });
+    expect(await v.waitDequeued(['b'], 20, false)).toBe('timeout');
+    const w = v.waitDequeued(['b'], 5_000, false);
+    v.onMutationAck('b', 14);
+    await v.onDequeued('b', 'ack');
+    expect(await w).toBe('all');
+  });
 });

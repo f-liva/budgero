@@ -84,11 +84,12 @@ export class Verdicts {
     this.notify();
   }
 
-  waitDequeued(opIds: string[], ms: number): Promise<WaitOutcome> {
+  /** `stopOnReordered`: false for a retry, whose queued ops are waited on even in a reordered record (§8.3). */
+  waitDequeued(opIds: string[], ms: number, stopOnReordered = true): Promise<WaitOutcome> {
     return new Promise((resolve) => {
       const check = () => {
         const ops = opIds.map((id) => this.d.ledger.byOpId(id));
-        const outcome: WaitOutcome | undefined = ops.some((r) => r?.reordered)
+        const outcome: WaitOutcome | undefined = stopOnReordered && ops.some((r) => r?.reordered)
           ? 'reordered'
           : ops.every((r, i) => {
               const state = r?.ops.find((o) => o.opId === opIds[i])?.state;
