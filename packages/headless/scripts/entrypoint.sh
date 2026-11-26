@@ -84,6 +84,21 @@ count_budget() {
     END { print n + 0 }' "$LOG"
 }
 
+# Keeps rebuilds.log lines from the last 30 days (malformed dropped); rewrites tmp -> fsync -> rename only when a line goes.
+trim_log() {
+  [ -f "$LOG" ] || return 0
+  node -e '
+    const fs = require("fs"), p = process.argv[1];
+    const lines = fs.readFileSync(p, "utf8").split("\n"); if (lines[lines.length - 1] === "") lines.pop();
+    const cut = Date.now() - 30 * 86400000;
+    const kept = lines.filter((l) => { try { return Date.parse(JSON.parse(l).ts) >= cut; } catch { return false; } });
+    if (kept.length === lines.length) process.exit(0);
+    const t = p + ".tmp-" + process.pid, fd = fs.openSync(t, "w");
+    fs.writeSync(fd, kept.map((l) => l + "\n").join("")); fs.fsyncSync(fd); fs.closeSync(fd);
+    fs.renameSync(t, p);
+  ' "$LOG" 2>/dev/null || log "rebuilds.log trim failed" null trim_failed
+}
+
 sleep_ms() {
   [ "$1" -gt 0 ] || return 0
   sleep "$(( $1 / 1000 )).$(printf %03d $(( $1 % 1000 )))" &
@@ -168,6 +183,7 @@ trap on_term TERM INT
 rm -f "$STATE" # a storm is not sticky across container restarts; rebuilds.log is the memory
 
 while :; do
+  trim_log
   log "launching worker" null start
   # $WORKER is a command line, split on purpose.
   $WORKER --config-dir "$D" "$@" &

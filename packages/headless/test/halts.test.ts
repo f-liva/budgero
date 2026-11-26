@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtemp, rm, appendFile } from 'node:fs/promises';
+import { mkdtemp, rm, appendFile, writeFile, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { recordHalt, countHalts } from '../src/platform/halts.js';
+import { recordHalt, countHalts, trimHalts } from '../src/platform/halts.js';
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'bh-halts-')); });
@@ -25,5 +25,25 @@ describe('halts', () => {
     expect(await countHalts(dir, 'quarantine', 60_000)).toBe(0);
     await recordHalt(dir, 'quarantine');
     expect(await countHalts(dir, 'quarantine', 60_000)).toBe(1);
+  });
+});
+
+describe('trimHalts', () => {
+  const now = Date.parse('2026-11-26T12:00:00Z');
+  const line = (ageDays: number, reason = 'quarantine') => JSON.stringify({ ts: new Date(now - ageDays * 86_400_000).toISOString(), reason }) + '\n';
+
+  it('removes 31-day lines and malformed ones, keeps the rest byte-identical', async () => {
+    const keep = line(29) + line(1, 'restore_loop');
+    await writeFile(join(dir, 'halts.log'), line(31) + 'garbage\n' + keep);
+    await trimHalts(dir, now);
+    expect(await readFile(join(dir, 'halts.log'), 'utf8')).toBe(keep);
+  });
+
+  it('does not rewrite (same inode) when nothing to remove, and tolerates a missing file', async () => {
+    await trimHalts(dir, now);
+    await writeFile(join(dir, 'halts.log'), line(29) + line(0));
+    const before = (await stat(join(dir, 'halts.log'))).ino;
+    await trimHalts(dir, now);
+    expect((await stat(join(dir, 'halts.log'))).ino).toBe(before);
   });
 });

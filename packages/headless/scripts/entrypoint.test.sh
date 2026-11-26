@@ -178,6 +178,19 @@ expect_halted rebuild_storm
 [ "$(launches)" = 2 ] || fail "want 2 launches (20th relaunched, 21st halted), got $(launches)"
 echo "ok - $NAME"
 
+begin "retention: 31-day line gone, 29-day stays, 75 storm count unchanged"
+prefill 1 1 0 $(( 31 * 86400 ))
+prefill 1 1 0 $(( 29 * 86400 ))
+printf 'garbage\n' >> "$D/rebuilds.log"
+prefill 75 75
+queue 75
+start_sup
+expect_halted rebuild_storm
+[ "$(grep -c "\"reason\":\"prefill\"" "$D/rebuilds.log")" = 76 ] || fail "want 76 prefill lines left (29 d + 75 recent), got $(grep -c prefill "$D/rebuilds.log")"
+[ "$(grep -c "garbage" "$D/rebuilds.log")" = 0 ] || fail "malformed line survived the trim"
+[ "$(log_count 75)" = 76 ] || fail "want 76 code-75 records (75 prefill + 1 new), got $(log_count 75)"
+echo "ok - $NAME"
+
 begin "75 after {code:75, outbox_size:1} not counted"
 prefill 19 75
 prefill 1 75 1

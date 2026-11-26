@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { HaltReason } from '../exit-codes.js';
 import { log } from '../logging.js';
@@ -31,4 +31,42 @@ export async function countHalts(dir: string, reason: HaltLogReason, windowMs: n
     }
   }
   return count;
+}
+
+export const RETENTION_MS = 30 * 86_400_000;
+
+/** Drops lines older than 30 days and malformed ones; no rewrite when nothing goes. Call before any append. */
+export async function trimHalts(dir: string, now = Date.now()): Promise<void> {
+  const path = join(dir, 'halts.log');
+  let text: string;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw e;
+  }
+  const lines = text.split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
+  const kept = lines.filter((l) => {
+    try {
+      return Date.parse((JSON.parse(l) as { ts: string }).ts) >= now - RETENTION_MS;
+    } catch {
+      return false;
+    }
+  });
+  if (kept.length === lines.length) return;
+  const tmp = `${path}.tmp-${process.pid}`;
+  try {
+    const fh = await open(tmp, 'w');
+    try {
+      await fh.writeFile(kept.map((l) => l + '\n').join(''));
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await rename(tmp, path);
+  } catch (e) {
+    await rm(tmp, { force: true });
+    throw e;
+  }
 }

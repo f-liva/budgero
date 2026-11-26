@@ -13,7 +13,7 @@ import { StateMachine, type ExitCode } from './state.js';
 import { BUNDLED_VERSION } from './version.js';
 import type { FileChain } from './platform/files.js';
 import { classifyFailure, HeadlessHttp } from './platform/http.js';
-import { recordHalt } from './platform/halts.js';
+import { recordHalt, trimHalts } from './platform/halts.js';
 import { Ledger } from './platform/ledger.js';
 import { Quarantine } from './platform/quarantine.js';
 import { OutboxStorage } from './platform/queue-storage.js';
@@ -332,6 +332,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     sm.set('bootstrapping');
     // 2. tokens: loaded with the config, handed to the API below
     // 3. rebuilds.log
+    await trimHalts(dir); // before any recordHalt can append
     info.lastExit = await readLastExit(dir);
     // 4. ledger reconciliation
     let pending: Set<string> | undefined; // drain tracker, armed after reconciliation
