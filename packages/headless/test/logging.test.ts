@@ -24,6 +24,18 @@ describe('redact', () => {
   });
 });
 
+describe('redact suffix match', () => {
+  it('redacts any field ending in a secret word, keeps ids', () => {
+    const r = redact({
+      accessToken: 'a', apiKey: 'b', spaceKey: 'c', refresh_token: 'd', Cookie: 'e', 'x-api-key': 'f',
+      mutationId: 'm', opId: 'o', version: 3, headers: { authorization: 'Basic zzz' },
+    }) as any;
+    for (const k of ['accessToken', 'apiKey', 'spaceKey', 'refresh_token', 'Cookie', 'x-api-key']) expect(r[k]).toBe('[redacted]');
+    expect(r.headers.authorization).toBe('[redacted]');
+    expect([r.mutationId, r.opId, r.version]).toEqual(['m', 'o', 3]);
+  });
+});
+
 describe('log', () => {
   it('writes one JSON line with state, passes mutationId, redacts fields', () => {
     const out = capture();

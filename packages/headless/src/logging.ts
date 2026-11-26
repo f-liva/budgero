@@ -1,6 +1,6 @@
 type Level = 'debug' | 'info' | 'warn' | 'error';
 
-const SECRET_KEY = /^(token|password|key|encryptedPayload|args|authorization)$/i;
+const SECRET_KEY = /(token|password|secret|key|authorization|encryptedpayload|args|cookie)$/i;
 let state = 'starting';
 
 export function setLogState(s: string): void {
