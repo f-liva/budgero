@@ -6,6 +6,7 @@ import type { MutationPayload } from '@budgero/runtime';
 import { Ledger, type LedgerOp, type LedgerRecord } from '../src/platform/ledger.js';
 import { StateMachine } from '../src/state.js';
 import { Verdicts } from '../src/writes/verdict.js';
+import { OutboxStorage } from '../src/platform/queue-storage.js';
 
 let dir: string;
 let ledger: Ledger;
@@ -131,6 +132,31 @@ describe('Verdicts', () => {
     await v.onDequeued('b', 'ack');
     expect((await persisted('k')).ops.map((o) => [o.state, o.version])).toEqual([['dropped', undefined], ['acked', 3]]);
     expect(onReordered).not.toHaveBeenCalled();
+  });
+
+  it('a failed ledger write is persisted by the retry save before the outbox rename', async () => {
+    await ledger.upsert(rec('k', [{ opId: 'a', create: true, result: { id: 5 } }]));
+    const box = new OutboxStorage(dir, { onEnqueued: (e) => v.onEnqueued(e), onDequeued: (id, c) => v.onDequeued(id, c), onClear() {} });
+    await box.save('s1', [m('a')]);
+    v.expect('k', 10, ['a']);
+    v.onMutationAck('a', 12);
+    vi.spyOn(ledger.chain, 'write').mockRejectedValueOnce(new Error('disk full'));
+    await expect(box.save('s1', [])).rejects.toThrow('disk full');
+    expect((await persisted('k')).ops[0].state).toBe('queued');
+    await box.save('s1', []);
+    const r = await persisted('k');
+    expect(r.reordered).toBe(true);
+    expect(r.ops[0]).toMatchObject({ state: 'acked', version: 12, result: null, requery: true });
+  });
+
+  it('a duplicate ack of an already dequeued op is not recorded', async () => {
+    await ledger.upsert(rec('k', [{ opId: 'a', state: 'acked', version: 11 }]));
+    v.onMutationAck('a', 11);
+    expect((v as unknown as { versions: Map<string, number> }).versions.size).toBe(0);
+  });
+
+  it('waitDequeued does not count an unknown op as dequeued', async () => {
+    expect(await v.waitDequeued(['nope'], 10)).toBe('timeout');
   });
 
   it("waitDequeued resolves 'all' once every op dequeued", async () => {

@@ -367,7 +367,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
         await box.save(spaceId, [...entries.filter((e) => !drop.has(e.id)), ...append]);
       }
       // Drain rule (§7.5.5): ops in the outbox now dequeue during the startup drain, with no verdict
-      for (const id of box.currentIds()) if (ledger.byOpId(id)) await ledger.setOpState(id, { drained: true });
+      ledger.markDrained(box.currentIds());
       await ledger.save();
       if (box.currentIds().size === 0) await quarantine.dropTainted();
     } catch (e) {

@@ -147,6 +147,11 @@ export class Ledger {
     return { append, remove };
   }
 
+  /** Drain rule (§7.5.5): mutates in memory (caller persists via save()). */
+  markDrained(ids: Set<string>): void {
+    for (const r of this.recs.values()) for (const op of r.ops) if (ids.has(op.opId)) op.drained = true;
+  }
+
   save(): Promise<void> {
     return this.chain.write({ records: [...this.recs.values()] });
   }

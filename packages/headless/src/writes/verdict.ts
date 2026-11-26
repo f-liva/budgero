@@ -20,6 +20,8 @@ export class Verdicts {
   constructor(private readonly d: { ledger: Ledger; sm: StateMachine; onReordered(key: string): void }) {}
 
   onMutationAck(id: string, version: number): void {
+    const state = this.d.ledger.byOpId(id)?.ops.find((o) => o.opId === id)?.state;
+    if (state !== undefined && DEQUEUED.has(state)) return; // duplicate ack of a dequeued op: nothing will consume it
     this.versions.set(id, version);
   }
 
@@ -41,8 +43,11 @@ export class Verdicts {
     this.expected.delete(id);
     const rec = this.d.ledger.byOpId(id);
     const op = rec?.ops.find((o) => o.opId === id);
-    // drop: the admin route already wrote `dropped`; a terminal op was settled by reconcile
-    if (cause === 'drop' || !rec || !op || DEQUEUED.has(op.state)) return this.notify();
+    if (!rec || !op) return this.notify();
+    // terminal: settled by reconcile/admin drop, or a previous attempt whose ledger write failed (memory is
+    // ahead of disk): persist again so this save never renames the outbox past an unsaved verdict (§8.1)
+    if (DEQUEUED.has(op.state)) return this.d.ledger.save().then(() => this.notify());
+    if (cause === 'drop') return this.notify(); // the admin route writes `dropped` itself
     op.state = 'acked';
     if (version !== undefined) op.version = version;
     let reordered = false;
@@ -77,7 +82,10 @@ export class Verdicts {
         const ops = opIds.map((id) => this.d.ledger.byOpId(id));
         const outcome: WaitOutcome | undefined = ops.some((r) => r?.reordered)
           ? 'reordered'
-          : ops.every((r, i) => DEQUEUED.has(r?.ops.find((o) => o.opId === opIds[i])?.state ?? 'acked'))
+          : ops.every((r, i) => {
+              const state = r?.ops.find((o) => o.opId === opIds[i])?.state;
+              return state !== undefined && DEQUEUED.has(state); // an unknown op never counts as dequeued
+            })
             ? 'all'
             : undefined;
         if (outcome) done(outcome);
