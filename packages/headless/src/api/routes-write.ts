@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { SchemaError, validateArgs } from '../writes/schemas.js';
 import { bodyHash } from '../writes/canonical.js';
@@ -38,7 +37,7 @@ async function submit(ctx: ApiCtx, key: string, method: string, path: string, bo
     if (o.op !== 'transactions.addTransfer') continue;
     // read outside the write lock: a racing loser is answered from the winner's record, so a spare UUID is harmless
     // a retry re-executes with the id the record already holds, never a fresh one
-    generated.transferId = rec?.generated.transferId ?? randomUUID();
+    generated.transferId = rec?.generated.transferId ?? globalThis.crypto.randomUUID(); // the registry's generator (shared.ts:428)
     o.args.transferId = generated.transferId;
   }
   return await ctx.writes!.execute({
