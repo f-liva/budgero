@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -604,5 +605,29 @@ describe.skipIf(!process.env.HEADLESS_BENCH).sequential('milestone 1 bench (spec
       await healthz503(h);
       await h.stop();
     }, 180_000);
+  });
+
+  describe.sequential('25/26. access_denied', () => {
+    it('25. wrong spaceId ⇒ halt access_denied, never 78', async () => {
+      const h = await headless(space, { config: { spaceId: randomUUID() } });
+      await h.waitState('halted', 60_000);
+      expect(await api(h, '/v1/status')).toMatchObject({ status: 200, body: { state: 'halted', reason: 'access_denied' } });
+      expect(await haltReasons(h)).toContain('access_denied');
+      expect(codes(await h.rebuildsLog())).not.toContain(78);
+      await h.stop();
+    }, 120_000);
+
+    it.each(['member_removed', 'blocked'])('26. WS close %s ⇒ halt access_denied, no exit', async (reason) => {
+      const p = await newProxy();
+      const h = await headless(space, { via: p });
+      await waitLive(h);
+      const rebuilds = (await h.rebuildsLog()).length;
+      p.closeClient(4000, reason);
+      await h.waitState('halted', 30_000);
+      expect(await api(h, '/v1/status')).toMatchObject({ status: 200, body: { state: 'halted', reason: 'access_denied' } });
+      expect(await haltReasons(h)).toContain('access_denied');
+      expect((await h.rebuildsLog()).length).toBe(rebuilds); // halted in place, the worker did not exit
+      await h.stop();
+    }, 120_000);
   });
 });

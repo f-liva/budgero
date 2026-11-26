@@ -64,6 +64,11 @@ export class Proxy {
     for (const pair of this.pairs) this.forward(pair, dir === 'toClient' ? 'in' : 'out', raw);
   }
 
+  /** Closes every client-side socket with this close frame (a server-initiated close, e.g. member_removed). */
+  closeClient(code: number, reason: string): void {
+    for (const pair of this.pairs) pair.client.close(code, reason);
+  }
+
   respondOnce(method: string, path: string, res: Canned): void {
     this.canned.push({ method, path, res });
   }

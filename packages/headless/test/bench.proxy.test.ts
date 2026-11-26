@@ -136,6 +136,14 @@ describe('bench Proxy', () => {
     expect(serverClosed).toContainEqual({ code: 4002, reason: 'bye' });
   });
 
+  it('closeClient(4000, member_removed) ⇒ the client sees code 4000 and that reason', async () => {
+    proxy = await Proxy.start(targetUrl);
+    const { ws } = await client(proxy);
+    const seen = new Promise<[number, string]>((r) => ws.once('close', (c, why) => r([c, why.toString()])));
+    proxy.closeClient(4000, 'member_removed');
+    expect(await seen).toEqual([4000, 'member_removed']);
+  });
+
   it('binary frames pass through unchanged', async () => {
     proxy = await Proxy.start(targetUrl);
     const ws = new WS(wsUrl(proxy));
