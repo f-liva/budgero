@@ -176,7 +176,8 @@ describe('PUT /v1/months/{m}/categories/{id}/assigned', () => {
     expect(executed).toHaveLength(1);
     await schema(await put(fx, catA, { amount: 900 }, '2026-13'), 'month');
     await schema(await put(fx, catA, {}), 'amount');
-    await schema(await put(fx, 999_999, { amount: 0 }), 'categoryId');
+    // a fresh key: the first one is recorded, and a different body under it answers key_reuse before live checks
+    await schema(await send(fx, 'PUT', `/v1/months/${M}/categories/999999/assigned`, { amount: 0 }, 'key-0000000000000003'), 'categoryId');
   });
 });
 
@@ -197,7 +198,7 @@ describe('POST /v1/months/{m}/move', () => {
     const fx = await setup();
     await move(fx, { from: catA, to: 'rta', amount: 300 });
     expect(ops()[0]!.args.assignments).toEqual([{ categoryId: catA, amount: 700, month: M, budgetId }]);
-    await schema(await move(fx, { from: catB, to: 'rta', amount: 1 }, M), 'amount'); // catB spent 10, nothing assigned
+    await schema(await send(fx, 'POST', `/v1/months/${M}/move`, { from: catB, to: 'rta', amount: 1 }, 'key-0000000000000003'), 'amount'); // catB spent 10, nothing assigned
   });
 
   it('move overspending the source in a future month ⇒ 422 unless allowOverspend', async () => {
