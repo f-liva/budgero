@@ -95,8 +95,8 @@ describe('assertOwnership', () => {
     ['budgets.delete', () => ({ id: ids.other }), 'id'],
     ['recurring.create', () => ({ input: { accountId: ids.acct, toAccountId: ids.foreignAcct, name: 'r', amount: 1, direction: 'outflow' } }), 'input.toAccountId'],
     ['recurring.update', () => ({ id: 999_999, patch: {} }), 'id'],
-    ['rules.create', () => ({ input: { name: 'r', conditions: [], actions: [{ type: 'category.set', payload: { categoryId: ids.foreignCat } }] } }), 'input.actions.0.payload.categoryId'],
-    ['rules.create', () => ({ input: { name: 'r', conditions: [{ field: 'account', operator: 'is', value: ids.foreignAcct }], actions: [] } }), 'input.conditions.0.value'],
+    ['rules.create', () => ({ input: { name: 'r', mode: 'one_time', conditions: [], actions: [{ type: 'category.set', payload: { categoryId: ids.foreignCat } }] } }), 'input.actions.0.payload.categoryId'],
+    ['rules.create', () => ({ input: { name: 'r', mode: 'one_time', conditions: [{ field: 'account', operator: 'is', value: ids.foreignAcct }], actions: [] } }), 'input.conditions.0.value'],
     ['rules.execute', () => ({ ruleId: 999_999, options: { transactionIds: [ids.tx] } }), 'ruleId'],
   ])('%s with a foreign reference ⇒ schema %s', (op, args, f) => {
     expect(own(op, args())).toBe(f);

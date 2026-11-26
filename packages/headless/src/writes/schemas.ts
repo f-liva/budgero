@@ -112,6 +112,7 @@ const RULE_FIELDS: Shape = {
   name: 'str', description: 'str', conditions: { arr: CONDITION }, actions: { arr: ACTION }, mode: RULE_MODE,
   enabled: 'bool', runOrder: 'int',
 };
+const { mode: _optionalMode, ...RULE_FIELDS_NO_MODE } = RULE_FIELDS;
 
 /** updateColumn: core normalises like this (core transactions/index.ts:2440; registry transactions.ts:1076). */
 const normaliseColumn = (name: unknown) => String(name ?? '').toLowerCase().replace(/_/g, '');
@@ -253,7 +254,8 @@ export const SCHEMAS: Record<string, OpSchema> = {
     shape: {
       'input!': {
         obj: {
-          ...RULE_FIELDS, budgetId: 'budgetId', 'name!': 'str', 'conditions!': { arr: CONDITION },
+          // mode required: core createRule defaults a missing one to 'continuous' (core rules/index.ts:465).
+          ...RULE_FIELDS_NO_MODE, budgetId: 'budgetId', 'name!': 'str', 'mode!': RULE_MODE, 'conditions!': { arr: CONDITION },
           'actions!': { arr: ACTION },
         },
       },

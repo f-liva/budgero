@@ -110,6 +110,8 @@ describe('validateArgs', () => {
     expect(field('rules.create', { input })).toBe('input.mode');
     expect(field('rules.update', { id: 1, patch: { mode: 'continuous' } })).toBe('patch.mode');
     expect(v('rules.create', { input: { ...input, mode: 'one_time' } }).input).toMatchObject({ budgetId: 7, mode: 'one_time' });
+    // core createRule defaults a missing mode to 'continuous' (core rules/index.ts:465): mode is required.
+    expect(field('rules.create', { input: { name: 'r', conditions: [], actions: [] } })).toBe('input.mode');
   });
 
   it('rules.execute 501 ids ⇒ schema; empty ⇒ schema', () => {
