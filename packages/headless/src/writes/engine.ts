@@ -145,7 +145,9 @@ export class WriteEngine {
           const phase = err instanceof OutboxWriteError ? 'outbox' : prepared ? 'apply' : 'prepare';
           // apply left partial writes in memory: no new write may pass the gate (§7.5.6)
           if (phase === 'apply') sm.set('draining', 'apply_throw');
-          log('error', 'write op threw', { record: keyRef(req.key), opId, index: i + 1, phase, err });
+          // name + code only: an op's message can carry user data (payee names, memos)
+          const e = err as { name?: unknown; code?: unknown };
+          log('error', 'write op threw', { record: keyRef(req.key), opId, index: i + 1, phase, err: { name: e?.name, code: e?.code } });
           fail = { i, phase };
           break;
         }

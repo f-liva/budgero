@@ -90,8 +90,11 @@ beforeEach(async () => {
 });
 /** An engine over the current sm/ledger/verdicts (called again after a simulated restart). */
 function build(): WriteEngine {
+  return new WriteEngine(deps());
+}
+function deps(): ConstructorParameters<typeof WriteEngine>[0] {
   const exit = (code: ExitCode, reason: string) => { if (sm.scheduleExit(code, reason)) exits.push([code, reason]); };
-  return new WriteEngine({
+  return {
     sm, ledger, verdicts, applyPhaseLock, dir, outbox: () => 0,
     quarantine: { blocking: () => blocking },
     diagnostics: () => diag,
@@ -99,7 +102,7 @@ function build(): WriteEngine {
     run,
     exit,
     halt: async (r) => { halts.push(r); sm.halt(r as never); },
-  });
+  };
 }
 afterEach(async () => {
   vi.useRealTimers();
@@ -550,5 +553,17 @@ describe('WriteEngine logging', () => {
     expect(all).not.toContain('RECOGNISABLE');
     expect(all).toContain(keyRef(k1));
     expect(keyRef(k1)).toMatch(/^[0-9a-f]{12}$/);
+  });
+
+  it('a throwing op logs its error name and code, never its message', async () => {
+    const out: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation(((s: string) => { out.push(s); return true; }) as never);
+    const err = Object.assign(new TypeError('payee "Mario Rossi" not found'), { code: 'E_PAYEE' });
+    const r = await new WriteEngine({ ...deps(), run: async () => { throw err; } }).execute(req(['a']));
+    vi.restoreAllMocks();
+    expect(r.status).toBe(422);
+    const line = JSON.parse(out.find((l) => l.includes('write op threw'))!);
+    expect(line.err).toEqual({ name: 'TypeError', code: 'E_PAYEE' });
+    expect(out.join('')).not.toContain('Mario Rossi');
   });
 });
