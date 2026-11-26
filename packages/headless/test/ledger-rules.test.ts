@@ -38,8 +38,9 @@ describe('decide', () => {
     expect(d.body.ops[0]).toMatchObject({ id: 'op1', version: 3 });
   });
   it('drained op => result null', () => {
-    const d = ans(decide(rec(['acked'], {}, [{ drained: true, result: 'x' }]), 'h'));
+    const d = ans(decide(rec(['acked'], {}, [{ drained: true, result: 'x', entry: { id: 'e' } as never }]), 'h'));
     expect(d.body.ops[0].result).toBeNull();
+    expect(d.body.ops[0].entry).toEqual({ id: 'e' });
     expect(d.body.ops[0].requery).toBeUndefined();
   });
   it('creates of a reordered record => requery', () => {
@@ -56,6 +57,12 @@ describe('decide', () => {
   });
   it('intent with all others acked => reexecute from first intent', () => {
     expect(decide(rec(['acked', 'intent', 'intent']), 'h')).toEqual({ kind: 'reexecute', fromIndex: 1 });
+  });
+  it('queued op before failed/skipped => wait, never 200', () => {
+    expect(decide(rec(['acked', 'queued', 'failed', 'skipped']), 'h')).toEqual({ kind: 'wait', opIds: ['op2'] });
+  });
+  it('record with no ops => 422 failed', () => {
+    expect(ans(decide(rec([]), 'h')).status).toBe(422);
   });
   it('dropped and unknown together => 409 (dropped first)', () => {
     expect(ans(decide(rec(['unknown', 'dropped']), 'h')).status).toBe(409);
