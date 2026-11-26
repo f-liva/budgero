@@ -13,6 +13,7 @@ export interface LedgerOp {
   entry?: MutationPayload;
   result?: unknown;
   version?: number;
+  create?: boolean; // set by the write engine: lets decide() flag requery on reordered creates
 }
 
 export interface LedgerRecord {
