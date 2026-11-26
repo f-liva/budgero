@@ -1,49 +1,87 @@
 import { randomUUID } from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
 import { SchemaError, validateArgs } from '../writes/schemas.js';
 import { bodyHash } from '../writes/canonical.js';
 import { decide } from '../writes/ledger-rules.js';
 import { assertOwnership } from '../writes/ownership.js';
+import {
+  addTransaction, addTransfer, checkAssignment, deleteTransaction, moveMoney, patchTransaction, putAssigned, type OpCall, type Plan,
+} from '../writes/wrappers.js';
+import type { ApiCtx } from '../startup.js';
 import { idempotencyKey, readJsonBody } from './body.js';
 import { tierOf } from './op-policy.js';
-import { json, NOT_READY, type Route } from './result.js';
+import { json, NOT_READY, type Result, type Route } from './result.js';
 import { readServices } from './routes-read.js';
 
 export const CREATE_OPS = ['transactions.add', 'categories.create', 'categoryGroups.create', 'accounts.create', 'recurring.create', 'transactions.addTransfer'];
 
-export const writeRoutes: Route[] = [
-  {
-    method: 'POST', path: /^\/v1\/ops\/([^/]+)$/, kind: 'write',
-    handle: async (ctx, [op], _q, req) => {
+type Body = Record<string, unknown>;
+type Build = (params: string[], body: Body, budgetId: number, ctx: ApiCtx) => Plan | Result;
+
+/** Ledger peek, ownership + live checks (only when the request will execute), then the engine. */
+async function submit(ctx: ApiCtx, key: string, method: string, path: string, body: Body, plan: Plan): Promise<Result> {
+  const budgetId = ctx.config!.budgetId;
+  // §8.3/§7.3: a retry the record answers must not depend on the current DB (a delete's row is gone)
+  const rec = ctx.ledger!.byKey(key);
+  const answerable = rec !== undefined && rec.bodyHash === bodyHash(method, path, body) && decide(rec, rec.bodyHash).kind !== 'reexecute';
+  let ops = plan.ops;
+  if (!answerable) {
+    const services = readServices(ctx);
+    if (services) {
+      const own = (xs: OpCall[]) => { for (const o of xs) assertOwnership(o.op, o.args, services, budgetId); return xs; }; // validated copies
+      ops = own(ops);
+      if (plan.live) ops = own(plan.live(services));
+    } else if (ctx.sm.state === 'live') return NOT_READY;
+  }
+  const generated: { transferId?: string } = {};
+  for (const o of ops) {
+    if (o.op !== 'transactions.addTransfer') continue;
+    // read outside the write lock: a racing loser is answered from the winner's record, so a spare UUID is harmless
+    // a retry re-executes with the id the record already holds, never a fresh one
+    generated.transferId = rec?.generated.transferId ?? randomUUID();
+    o.args.transferId = generated.transferId;
+  }
+  return await ctx.writes!.execute({
+    key, method, path, body, ops: ops.map((o) => ({ ...o, create: CREATE_OPS.includes(o.op) })), generated,
+  });
+}
+
+/** A write route: Idempotency-Key, body, `build` (policy + schemas), then `submit`. */
+function writeRoute(method: string, path: RegExp, build: Build, readBody = true): Route {
+  return {
+    method, path, kind: 'write',
+    handle: async (ctx, params, _q, req) => {
       try {
         const key = idempotencyKey(req!);
-        const body = await readJsonBody(req!);
-        const tier = tierOf(op!);
-        if (tier === 'closed' || (tier === 'destructive' && !ctx.config!.allowDestructive)) return json(403, { error: 'policy' });
-        const budgetId = ctx.config!.budgetId;
-        const args = validateArgs(op!, body, { budgetId });
-        // §8.3/§7.3: a retry the record answers must not depend on the current DB (a delete's row is gone)
-        const path = `/v1/ops/${op}`;
-        const rec = ctx.ledger!.byKey(key);
-        const answerable = rec !== undefined && rec.bodyHash === bodyHash('POST', path, body) && decide(rec, rec.bodyHash).kind !== 'reexecute';
-        if (!answerable) {
-          const services = readServices(ctx);
-          if (services) assertOwnership(op!, args, services, budgetId); // on the validated copy
-          else if (ctx.sm.state === 'live') return NOT_READY;
-        }
-        const generated: { transferId?: string } = {};
-        if (op === 'transactions.addTransfer') {
-          // read outside the write lock: a racing loser is answered from the winner's record, so a spare UUID is harmless
-          // a retry re-executes with the id the record already holds, never a fresh one
-          generated.transferId = ctx.ledger!.byKey(key)?.generated.transferId ?? randomUUID();
-          args.transferId = generated.transferId;
-        }
-        return await ctx.writes!.execute({
-          key, method: 'POST', path, body, ops: [{ op: op!, args, create: CREATE_OPS.includes(op!) }], generated,
-        });
+        const body = (readBody ? await readJsonBody(req!) : {}) as Body;
+        const plan = build(params, body, ctx.config!.budgetId, ctx);
+        if ('status' in plan) return plan;
+        return await submit(ctx, key, method, pathOf(req!), body, plan);
       } catch (e) {
         if (e instanceof SchemaError) return json(422, { error: 'schema', field: e.field });
         throw e;
       }
     },
-  },
+  };
+}
+const pathOf = (req: IncomingMessage) => new URL(req.url ?? '/', 'http://localhost').pathname;
+
+const STRICT = { overAssign: false, overspend: false };
+
+export const writeRoutes: Route[] = [
+  writeRoute('POST', /^\/v1\/ops\/([^/]+)$/, ([op], body, budgetId, ctx) => {
+    const tier = tierOf(op!);
+    if (tier === 'closed' || (tier === 'destructive' && !ctx.config!.allowDestructive)) return json(403, { error: 'policy' });
+    const o: OpCall = { op: op!, args: validateArgs(op!, body, { budgetId }) };
+    // §10: the generic op gets the PUT's checks; overriding them takes the PUT's flags
+    if (op === 'monthlyBudgets.upsertAssignment') return { ops: [o], live: (s) => { checkAssignment(s, o.args, STRICT); return [o]; } };
+    return { ops: [o] };
+  }),
+  writeRoute('POST', /^\/v1\/transactions$/, (_p, body, b) => addTransaction(body, b)),
+  writeRoute('PATCH', /^\/v1\/transactions\/([^/]+)$/, ([id], body, b) => patchTransaction(id!, body, b)),
+  writeRoute('DELETE', /^\/v1\/transactions\/([^/]+)$/, ([id], _body, b) => deleteTransaction(id!, b), false),
+  writeRoute('POST', /^\/v1\/transfers$/, (_p, body, b) => addTransfer(body, b)),
+  writeRoute('PUT', /^\/v1\/months\/([^/]+)\/categories\/([^/]+)\/assigned$/, ([m, id], body, b) => putAssigned(m!, id!, body, b)),
+  // issued by the endpoint: batchUpsertAssignments bypasses the destructive tier (§9)
+  writeRoute('POST', /^\/v1\/months\/([^/]+)\/move$/, ([m], body, b) => moveMoney(m!, body, b)),
 ];

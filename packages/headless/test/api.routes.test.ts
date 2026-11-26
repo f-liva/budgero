@@ -12,7 +12,7 @@ const TABLE: Array<[string, string, string | undefined, number[]]> = [
   ['GET', '/v1/status', ADMIN, [200, 200, 200, 200, 200, 200, 200]],
   ['GET', '/v1/mutations/hdl_x', READ, [404, 200, 200, 200, 200, 200, 200]],
   ['GET', '/v1/accounts', READ, [503, 503, 503, 200, 503, 503, 503]],
-  ['POST', '/v1/transactions', WRITE, [503, 503, 503, 503, 503, 503, 503]],
+  ['POST', '/v1/unrouted', WRITE, [503, 503, 503, 503, 503, 503, 503]], // routed writes: api.writes / wrappers tests
   ['POST', '/v1/admin/quarantine/k1/ack', ADMIN, [404, 200, 200, 200, 200, 200, 503]],
   ['POST', '/v1/admin/quarantine/k1/retry', ADMIN, [404, 409, 409, 200, 409, 409, 503]],
   ['POST', '/v1/admin/outbox/hdl_x/drop', ADMIN, [404, 409, 409, 409, 200, 409, 503]],
@@ -70,7 +70,7 @@ describe('§7.3 route × state table', () => {
 
   it('every write method without a route yet answers 503 not_ready', async () => {
     f = await seeded('live');
-    for (const [m, p] of [['PATCH', '/v1/transactions/1'], ['DELETE', '/v1/transactions/1'], ['PUT', '/v1/months/2026-11/categories/1/assigned']]) {
+    for (const [m, p] of [['PATCH', '/v1/accounts/1'], ['DELETE', '/v1/categories/1'], ['PUT', '/v1/unrouted']]) {
       const res = await f.req(m!, p!, WRITE);
       expect(res.status).toBe(503);
       expect(await res.json()).toEqual({ error: 'not_ready' });

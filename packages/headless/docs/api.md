@@ -1,4 +1,4 @@
-# Headless REST API (v1, milestone 1)
+# Headless REST API (v1, milestones 1-2)
 
 `node:http` on `0.0.0.0:<config.port>` (default 8787). JSON in and out, `content-type: application/json`.
 Spec: `lzc-budgero/docs/superpowers/specs/2026-11-24-budgero-headless-client-design.md` §7.3, §8.2, §8.4, §10.
@@ -13,8 +13,9 @@ Roles: `read` (GET), `write` (+ writes), `admin` (+ `/v1/admin/*`). `GET /health
 ## States
 
 Route × state codes are exactly the §7.3 table. Reads answer `503 {"error":"not_ready"}` outside `live`,
-except in `bootstrapping` once the activation report was accepted (then `stale: true`). In M1 every write
-(`POST/PATCH/PUT/DELETE` under `/v1/` except admin) answers `503 {"error":"not_ready"}` in every state. Unknown route ⇒ `404 {"error":"not_found"}`.
+except in `bootstrapping` once the activation report was accepted (then `stale: true`). Writes: see
+[Writes](#writes-milestone-2); a write method on a `/v1/` path with no route answers `503 {"error":"not_ready"}`.
+Unknown route ⇒ `404 {"error":"not_found"}`.
 
 ## Services
 
@@ -51,7 +52,7 @@ outbox_divergent, last_nack, rebuilds_24h, restores_24h, live_since, last_exit: 
 rules_in_budget, restores_inproc_24h, quarantined: [{key, version, op, error, acked, covered, tainted}],
 versions: {server, bundled}}`. `rebuilds_24h`/`restores_24h` count exits 75/77 in `rebuilds.log` (malformed
 lines skipped), `restores_inproc_24h` the `restore_inproc` lines of `halts.log`, `rules_in_budget` the
-enabled continuous rules. `last_nack`/`outbox_divergent` are always `null`/`false` in M1.
+enabled continuous rules. `last_nack`/`outbox_divergent` come from the nack handling (§8.2).
 
 `GET /v1/mutations/{id}` ⇒ `{id, state, version, reordered}`, `intent|queued` shown as `pending`.
 
@@ -64,3 +65,48 @@ enabled continuous rules. `last_nack`/`outbox_divergent` are always `null`/`fals
   the outbox and a `nacked` op of it still in the outbox, else `409`) ⇒ `{dropped: [ids]}`: every op of the record still in the outbox marked
   `dropped`, removed from `outbox.json`, exit 75 scheduled at once. A failed ledger/outbox write ⇒ halt
   `durable_write_failed`, `500 {"error":"durable_write_failed"}`. `404` for an id not in the ledger.
+
+## Writes (milestone 2)
+
+Role `write`. Every write needs `Idempotency-Key: [A-Za-z0-9_-]{16,128}` and (except `DELETE`) a JSON object
+body of at most 64 KiB. Amounts are integer milliunits. Ids are checked against `config.budgetId`;
+`budgetId` is forced wherever an op carries one.
+
+| Route | Ops issued |
+|---|---|
+| `POST /v1/ops/{op}` | the op, body = its args (§9 schema; tier from `GET /v1/ops`) |
+| `POST /v1/transactions` | 1 × `transactions.add`, body = its args |
+| `PATCH /v1/transactions/{id}` | one `transactions.updateColumn` per field, in this order: `memo`, `payee`, `date`, `categoryId`, `outflow`, `inflow`; then `cleared` ⇒ `transactions.setCleared`. At least one field |
+| `DELETE /v1/transactions/{id}` | 1 × `transactions.delete` (no body) |
+| `POST /v1/transfers` | 1 × `transactions.addTransfer` (`{source, destination, time?}`); `transferId` generated and kept for retries |
+| `PUT /v1/months/{YYYY-MM}/categories/{id}/assigned` | 1 × `monthlyBudgets.upsertAssignment`; body `{amount, allowOverAssign?, allowOverspend?}`, `amount` = the new assigned total |
+| `POST /v1/months/{YYYY-MM}/move` | 1 × `monthlyBudgets.batchUpsertAssignments` (not subject to `allowDestructive`); body `{from: id\|"rta", to: id\|"rta", amount, allowOverAssign?, allowOverspend?}` |
+
+Checks (the web app's, run on the live DB only when the request will execute; a retry the ledger answers
+skips them):
+- assigned: an increase above Ready to Assign ⇒ `422 field allowOverAssign` unless `allowOverAssign: true`;
+  a decrease that `checkFutureOverspending` flags ⇒ `422 field allowOverspend` unless `allowOverspend: true`.
+  The generic `POST /v1/ops/monthlyBudgets.upsertAssignment` applies the same checks with no override.
+- move: `amount > 0` (else `field amount`), `from ≠ to` (else `field to`). From a category: its available must
+  be > 0 (else `field amount`), the amount is clamped to it, the future-overspend check runs on the source
+  (`allowOverspend`), and the op carries two absolute totals (source assigned − moved, target assigned + moved),
+  one when `to` is `rta`. From `rta`: one entry (target + amount), over-assign checked (`allowOverAssign`).
+  An id with no row in the month ⇒ `field from|to`.
+
+Answer body (`WriteAnswer`, `src/writes/ledger-rules.ts`):
+`{mutationIds: [opId], ops: [{id, state, version, result?, requery?, entry?}], results: [result of each acked op],
+status?, reordered?, partial?, error?}`, e.g. `200 {"results":[{"id":8631}],"mutationIds":["hdl_…"],"ops":[…]}`.
+
+| Code | Body | When |
+|---|---|---|
+| 200 | answer, optional `reordered`/`partial`, `requery: true` on a create op of a reordered record | every op the server acked (or settled with some failed/skipped: `partial`) |
+| 202 | answer + `status: pending\|blocked\|unknown` | not yet acked within 30 s, nacked, or outbox write unknown |
+| 403 | `{"error":"policy"}` / `{"error":"role"}` | op not allowed by tier / token role |
+| 409 | answer + `error: dropped` | an op was dropped by the admin |
+| 422 | `{"error":"schema","field"}` | bad key, body, args, foreign id, failed check; nothing recorded |
+| 422 | `{"error":"key_reuse"}` | same key, different method/path/body |
+| 422 | answer + `error: failed` | the first op failed in prepare/apply |
+| 429 | `{"error":"rebuild_window"}` | more than 5 exits 76 in 10 min |
+| 503 | `{"error":"pending\|quarantine_pending\|not_ready"}` | write gate closed (§7.3, §8.1) |
+
+A retry with the same key and body answers from the ledger in any state the route is reachable.
