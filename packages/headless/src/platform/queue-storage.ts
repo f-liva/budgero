@@ -10,6 +10,14 @@ export class OutboxRejectedError extends Error {
   }
 }
 
+/** A failed `outbox.json` write inside save(): the entry's durability is unknown (§7.5.6 `outbox.add`). */
+export class OutboxWriteError extends Error {
+  constructor(cause: unknown) {
+    super('outbox write failed', { cause });
+    this.name = 'OutboxWriteError';
+  }
+}
+
 export interface OutboxHooks {
   onEnqueued(entry: MutationPayload): Promise<void> | void;
   onDequeued(id: string, cause: 'ack' | 'drop'): Promise<void> | void;
@@ -63,7 +71,7 @@ export class OutboxStorage implements QueueStorage {
       pending.push(this.hooks.onDequeued(id, this.pendingDrops.has(id) ? 'drop' : 'ack'));
     }
     await Promise.all(pending);
-    await this.chain.write([...this.others, ...queue]);
+    await this.chain.write([...this.others, ...queue]).catch((e: unknown) => { throw new OutboxWriteError(e); });
     // only after the write: a failed drop must still report 'drop' on the next save
     for (const id of this.lastSavedIds) if (!ids.has(id)) this.pendingDrops.delete(id);
     this.lastSavedIds = ids;

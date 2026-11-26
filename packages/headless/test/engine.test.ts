@@ -1,0 +1,355 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { MutationPayload, MutationSpec } from '@budgero/runtime';
+import { Mutex } from '../src/locks.js';
+import { StateMachine, type ExitCode } from '../src/state.js';
+import { Ledger } from '../src/platform/ledger.js';
+import { OutboxWriteError } from '../src/platform/queue-storage.js';
+import { Verdicts } from '../src/writes/verdict.js';
+import { WriteEngine, type WriteRequest } from '../src/writes/engine.js';
+
+let dir: string;
+let sm: StateMachine;
+let ledger: Ledger;
+let verdicts: Verdicts;
+let applyPhaseLock: Mutex;
+let diag: { cursor: number; catchUpInProgress: boolean; pendingCount: number; connected: boolean; receiveIdle: boolean };
+let blob: boolean;
+let blocking: boolean;
+let latch: ReturnType<typeof vi.fn<() => void>>;
+let exits: Array<[ExitCode, string]>;
+let halts: string[];
+let specs: MutationSpec[];
+/** Per op name: what the fake pipeline does (default: prepare, enqueue, return a result). */
+let behaviour: Record<string, 'prepare_throw' | 'apply_throw' | 'outbox_throw' | undefined>;
+let engine: WriteEngine;
+
+const entry = (spec: MutationSpec): MutationPayload => ({
+  id: spec.idempotencyKey!, v: 1, op: spec.op, args: spec.payload, baseVersion: 0, timestamp: new Date(), spaceId: 's1',
+});
+
+async function run(spec: MutationSpec, onPrepared: () => void): Promise<{ result: unknown }> {
+  specs.push(spec);
+  const b = behaviour[spec.op];
+  if (b === 'prepare_throw') throw new Error('prepare failed');
+  onPrepared();
+  if (b === 'apply_throw') throw new Error('apply failed');
+  await verdicts.onEnqueued(entry(spec)); // the outbox hook: ledger queued before the rename
+  if (b === 'outbox_throw') throw new OutboxWriteError(new Error('ENOSPC'));
+  return { result: `res:${spec.op}` };
+}
+
+const ack = async (i: number, version: number, key = 'key-0000000000000001') => {
+  const id = ledger.byKey(key)!.ops[i]!.opId;
+  verdicts.onMutationAck(id, version);
+  await verdicts.onDequeued(id, 'ack');
+};
+const until = async (cond: () => boolean) => {
+  for (let n = 0; n < 200 && !cond(); n++) await new Promise((r) => setTimeout(r, 1));
+  expect(cond()).toBe(true);
+};
+const req = (ops: string[], key = 'key-0000000000000001', creates: boolean[] = []): WriteRequest => ({
+  key, method: 'POST', path: '/v1/x', body: { ops },
+  ops: ops.map((op, i) => ({ op, args: { n: i }, create: creates[i] ?? false })),
+});
+const rec = (key = 'key-0000000000000001') => ledger.byKey(key);
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'bh-engine-'));
+  sm = new StateMachine();
+  sm.state = 'live';
+  ledger = new Ledger(dir, () => false);
+  latch = vi.fn<() => void>();
+  exits = [];
+  halts = [];
+  specs = [];
+  behaviour = {};
+  const exit = (code: ExitCode, reason: string) => { if (sm.scheduleExit(code, reason)) exits.push([code, reason]); };
+  verdicts = new Verdicts({ ledger, sm, onReordered: () => { latch(); exit(75, 'reordered'); } });
+  applyPhaseLock = new Mutex();
+  diag = { cursor: 10, catchUpInProgress: false, pendingCount: 0, connected: true, receiveIdle: true };
+  blob = true;
+  blocking = false;
+  engine = new WriteEngine({
+    sm, ledger, verdicts, applyPhaseLock, dir,
+    quarantine: { blocking: () => blocking },
+    diagnostics: () => diag,
+    blobCheckPassed: () => blob,
+    run,
+    exit,
+    halt: async (r) => { halts.push(r); sm.halt(r as never); },
+  });
+});
+afterEach(async () => {
+  vi.useRealTimers();
+  await ledger.chain.settled();
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe('WriteEngine gate', () => {
+  const cases: Array<[string, () => void, string]> = [
+    ['not live', () => { sm.state = 'draining'; }, 'not_ready'],
+    ['catch-up running', () => { diag.catchUpInProgress = true; }, 'not_ready'],
+    ['pending outbox', () => { diag.pendingCount = 1; }, 'pending'],
+    ['disconnected', () => { diag.connected = false; }, 'not_ready'],
+    ['receive busy', () => { diag.receiveIdle = false; }, 'not_ready'],
+    ['blob check not passed', () => { blob = false; }, 'not_ready'],
+    ['quarantine blocking', () => { blocking = true; }, 'quarantine_pending'],
+  ];
+  for (const [name, close, error] of cases) {
+    it(`gate closed (${name}) => 503 ${error}, no ledger record`, async () => {
+      close();
+      const r = await engine.execute(req(['a']));
+      expect(r).toEqual({ status: 503, body: { error } });
+      expect(rec()).toBeUndefined();
+      expect(applyPhaseLock.held).toBe(false);
+    });
+  }
+
+  it('6th 76 in 10 min => 429', async () => {
+    const now = Date.now();
+    const line = (code: number, agoMs: number) => JSON.stringify({ ts: new Date(now - agoMs).toISOString(), code, reason: 'x', outbox_size: 0 });
+    const lines = [1, 2, 3, 4, 5].map((n) => line(76, n * 60_000));
+    await writeFile(join(dir, 'rebuilds.log'), [...lines, line(76, 20 * 60_000), line(75, 1000)].join('\n') + '\n');
+    behaviour.a = 'prepare_throw'; // answers at once once past the gate
+    expect((await engine.execute(req(['a']))).status).toBe(422); // 5 in the window: allowed
+    await writeFile(join(dir, 'rebuilds.log'), [...lines, line(76, 1000)].join('\n') + '\n');
+    expect(await engine.execute(req(['a'], 'key-0000000000000002'))).toEqual({ status: 429, body: { error: 'rebuild_window' } });
+    expect(rec('key-0000000000000002')).toBeUndefined();
+  });
+});
+
+describe('WriteEngine execution', () => {
+  it('happy path: intent then queued then acked; 200 with result', async () => {
+    const p = engine.execute(req(['a']));
+    await until(() => rec()?.ops[0]?.state === 'queued' && !applyPhaseLock.held); // released before any ack
+    expect(rec()!.base).toBe(10);
+    await ack(0, 11);
+    const r = await p;
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ results: ['res:a'], mutationIds: [rec()!.ops[0]!.opId], ops: [{ state: 'acked', version: 11 }] });
+    expect(exits).toEqual([]);
+  });
+
+  it('op passed to the pipeline carries idempotencyKey=opId and no mutationId', async () => {
+    const p = engine.execute(req(['a']));
+    await until(() => specs.length === 1);
+    expect(specs[0]).toEqual({ op: 'a', payload: { n: 0 }, idempotencyKey: rec()!.ops[0]!.opId });
+    expect(specs[0]!.mutationId).toBeUndefined();
+    await ack(0, 11);
+    await p;
+  });
+
+  it('base = max(cursor, highest own ack)', async () => {
+    verdicts.onMutationAck('someone-else-earlier', 14); // own ack whose cursor update has not landed yet
+    const p = engine.execute(req(['a']));
+    await until(() => rec()?.ops[0]?.state === 'queued');
+    expect(rec()!.base).toBe(14);
+    await ack(0, 15);
+    expect((await p).status).toBe(200);
+  });
+
+  it('prepare throw on op 2 of 2 => op 2 failed, 200 partial after op 1 acks, no exit', async () => {
+    behaviour.b = 'prepare_throw';
+    const p = engine.execute(req(['a', 'b']));
+    await until(() => rec()?.ops[1]?.state === 'failed');
+    expect(sm.state).toBe('live');
+    await ack(0, 11);
+    const r = await p;
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ partial: true, ops: [{ state: 'acked' }, { state: 'failed' }] });
+    expect(rec()!.partial).toBe(true);
+    expect(exits).toEqual([]);
+  });
+
+  it('prepare throw on op 1 => 422 failed, later ops skipped, no exit', async () => {
+    behaviour.a = 'prepare_throw';
+    const r = await engine.execute(req(['a', 'b']));
+    expect(r.status).toBe(422);
+    expect(rec()!.ops.map((o) => o.state)).toEqual(['failed', 'skipped']);
+    expect(exits).toEqual([]);
+    expect(sm.state).toBe('live');
+  });
+
+  it('apply throw on op 1 => 422 failed, draining at once, exit 76 scheduled, write lock never released', async () => {
+    behaviour.a = 'apply_throw';
+    const states: string[] = [];
+    sm.onStateChange((s) => states.push(s));
+    const r = await engine.execute(req(['a', 'b']));
+    expect(r.status).toBe(422);
+    expect(states[0]).toBe('draining');
+    expect(sm.reason).toBe('apply_throw');
+    expect(exits).toEqual([[76, 'apply_throw']]);
+    expect(rec()!.ops.map((o) => o.state)).toEqual(['failed', 'skipped']);
+    // the global write lock is kept: a later request never reaches decide()
+    let second = false;
+    void engine.execute(req(['a'], 'key-0000000000000002')).then(() => { second = true; });
+    await new Promise((r2) => setTimeout(r2, 20));
+    expect(second).toBe(false);
+  });
+
+  it('apply throw on op 2 => 200 partial after op 1 ack, exit 76', async () => {
+    behaviour.b = 'apply_throw';
+    const p = engine.execute(req(['a', 'b']));
+    await until(() => exits.length === 1);
+    expect(exits).toEqual([[76, 'apply_throw']]);
+    expect(sm.state).toBe('draining');
+    await ack(0, 11);
+    const r = await p;
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ partial: true, ops: [{ state: 'acked' }, { state: 'failed' }] });
+  });
+
+  it('apply throw on op 2: the rebuild waits landed dequeues, then answers 202 pending if op 1 never acked', async () => {
+    behaviour.b = 'apply_throw';
+    const p = engine.execute(req(['a', 'b']));
+    await until(() => exits.length === 1);
+    await engine.waitLandedDequeues(5); // the rebuild's bounded wait
+    await engine.answerInFlight();
+    const r = await p;
+    expect(r.status).toBe(202);
+    expect(r.body).toMatchObject({ status: 'pending', ops: [{ state: 'queued' }, { state: 'failed' }] });
+  });
+
+  it('outbox write failure => 202 unknown, halt outbox_write_failed', async () => {
+    behaviour.a = 'outbox_throw';
+    const r = await engine.execute(req(['a', 'b']));
+    expect(r.status).toBe(202);
+    expect(r.body).toMatchObject({ status: 'unknown', ops: [{ state: 'unknown' }, { state: 'skipped' }] });
+    expect(halts).toEqual(['outbox_write_failed']);
+    expect(exits).toEqual([]);
+  });
+
+  it('reordered => 200 reordered with requery, exit 75 scheduled, latch closed', async () => {
+    const p = engine.execute(req(['a'], undefined, [true]));
+    await until(() => rec()?.ops[0]?.state === 'queued');
+    await ack(0, 13); // a peer mutation took 11
+    const r = await p;
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ reordered: true, ops: [{ state: 'acked', result: null, requery: true }] });
+    expect(exits).toEqual([[75, 'reordered']]);
+    expect(latch).toHaveBeenCalled();
+  });
+
+  it('timeout => 202 pending, ledger completed later by the observer', async () => {
+    vi.useFakeTimers();
+    const p = engine.execute(req(['a']));
+    await vi.waitFor(() => expect(rec()?.ops[0]?.state).toBe('queued'));
+    await vi.advanceTimersByTimeAsync(30_000);
+    const r = await p;
+    expect(r.status).toBe(202);
+    expect(r.body).toMatchObject({ status: 'pending', ops: [{ state: 'queued' }] });
+    vi.useRealTimers();
+    await ack(0, 11);
+    expect(rec()!.ops[0]).toMatchObject({ state: 'acked', version: 11, result: 'res:a' });
+  });
+
+  it('same key twice concurrently => second waits on the lock and is answered from the record, one execution', async () => {
+    const p1 = engine.execute(req(['a']));
+    const p2 = engine.execute(req(['a']));
+    await until(() => rec()?.ops[0]?.state === 'queued');
+    await ack(0, 11);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe(200);
+    expect(r2).toEqual(r1);
+    expect(specs).toHaveLength(1);
+  });
+
+  it('same key, different body => 422 key_reuse', async () => {
+    const p = engine.execute(req(['a']));
+    await until(() => rec()?.ops[0]?.state === 'queued');
+    await ack(0, 11);
+    await p;
+    expect(await engine.execute({ ...req(['a']), body: { other: 1 } })).toEqual({ status: 422, body: { error: 'key_reuse' } });
+  });
+
+  it('retry of a reordered record => 200 reordered, id null', async () => {
+    const p = engine.execute(req(['a'], undefined, [true]));
+    await until(() => rec()?.ops[0]?.state === 'queued');
+    await ack(0, 12);
+    await p;
+    const r = await engine.execute(req(['a'], undefined, [true]));
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ reordered: true, results: [null], ops: [{ result: null, requery: true }] });
+    expect(specs).toHaveLength(1);
+  });
+
+  it('client socket closed during the wait => op acked in ledger; retry => 200 stored result', async () => {
+    vi.useFakeTimers();
+    const p = engine.execute(req(['a']));
+    await vi.waitFor(() => expect(rec()?.ops[0]?.state).toBe('queued'));
+    await vi.advanceTimersByTimeAsync(30_000); // nobody reads this answer
+    await p;
+    vi.useRealTimers();
+    await ack(0, 11);
+    const r = await engine.execute(req(['a']));
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ results: ['res:a'], ops: [{ state: 'acked', version: 11 }] });
+    expect(specs).toHaveLength(1);
+  });
+
+  it('retry of a queued record waits for the dequeue without the write lock', async () => {
+    vi.useFakeTimers();
+    const p = engine.execute(req(['a']));
+    await vi.waitFor(() => expect(rec()?.ops[0]?.state).toBe('queued'));
+    await vi.advanceTimersByTimeAsync(30_000);
+    await p;
+    vi.useRealTimers();
+    const retry = engine.execute(req(['a']));
+    await new Promise((r) => setTimeout(r, 5));
+    // the retry waits without the write lock: another key reaches the gate meanwhile
+    diag.pendingCount = 1;
+    expect(await engine.execute(req(['b'], 'key-0000000000000002'))).toEqual({ status: 503, body: { error: 'pending' } });
+    await ack(0, 11);
+    expect((await retry).status).toBe(200);
+  });
+
+  it('intent ops are re-executed with the same opIds and a refreshed base', async () => {
+    const p = engine.execute(req(['a', 'b']));
+    await until(() => rec()?.ops[1]?.state === 'queued');
+    await ack(0, 11);
+    await ack(1, 12);
+    await p;
+    // simulate a crash after op 1 acked and before op 2 was enqueued
+    const r0 = rec()!;
+    r0.ops[1] = { opId: r0.ops[1]!.opId, state: 'intent' };
+    await ledger.upsert(r0);
+    specs = [];
+    diag.cursor = 20;
+    const retry = engine.execute(req(['a', 'b']));
+    await until(() => rec()?.ops[1]?.state === 'queued');
+    expect(specs.map((s) => s.idempotencyKey)).toEqual([r0.ops[1]!.opId]);
+    expect(rec()!.base).toBe(20);
+    await ack(1, 21); // base + 1 for the first op of this execution: in order
+    const r = await retry;
+    expect(r.status).toBe(200);
+    expect(r.body).not.toHaveProperty('reordered');
+  });
+
+  it('outbox_blocked: a record with queued ops answers 202 blocked', async () => {
+    vi.useFakeTimers();
+    const p = engine.execute(req(['a']));
+    await vi.waitFor(() => expect(rec()?.ops[0]?.state).toBe('queued'));
+    await vi.advanceTimersByTimeAsync(30_000);
+    await p;
+    vi.useRealTimers();
+    sm.state = 'outbox_blocked';
+    const r = await engine.execute(req(['a']));
+    expect(r.status).toBe(202);
+    expect(r.body).toMatchObject({ status: 'blocked' });
+  });
+
+  it('answerInFlight during a 77 => 202 pending with per-op states', async () => {
+    const p = engine.execute(req(['a', 'b']));
+    await until(() => rec()?.ops[1]?.state === 'queued');
+    await ack(0, 11);
+    sm.set('draining', 'blob_newer');
+    sm.scheduleExit(77, 'blob_newer');
+    await engine.answerInFlight();
+    const r = await p;
+    expect(r.status).toBe(202);
+    expect(r.body).toMatchObject({ status: 'pending', ops: [{ state: 'acked', version: 11 }, { state: 'queued' }] });
+  });
+});

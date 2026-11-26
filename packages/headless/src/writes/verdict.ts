@@ -16,13 +16,20 @@ export class Verdicts {
   private readonly versions = new Map<string, number>(); // opId -> version from onMutationAck
   private readonly expected = new Map<string, number>(); // opId -> base + i
   private readonly listeners = new Set<() => void>();
+  private maxAck = 0;
 
   constructor(private readonly d: { ledger: Ledger; sm: StateMachine; onReordered(key: string): void }) {}
 
   onMutationAck(id: string, version: number): void {
+    this.maxAck = Math.max(this.maxAck, version);
     const state = this.d.ledger.byOpId(id)?.ops.find((o) => o.opId === id)?.state;
     if (state !== undefined && DEQUEUED.has(state)) return; // duplicate ack of a dequeued op: nothing will consume it
     this.versions.set(id, version);
+  }
+
+  /** Highest version among own acks: the cursor can lag one own ack (§7.5.5 base). */
+  highestAck(): number {
+    return this.maxAck;
   }
 
   onEnqueued(entry: MutationPayload): Promise<void> {

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { WsMessage } from '@budgero/runtime';
+import type { MutationSpec, SyncDiagnostics, WsMessage } from '@budgero/runtime';
 import { DEFAULT_CONFIG_DIR, DEFAULT_PORT, loadConfig, type HeadlessConfig, type Token } from './config.js';
 import { configureCrashPoints, crashAt, CRASH_POINTS, type CrashPoint } from './crash-points.js';
 import { ConfigError } from './errors.js';
@@ -18,6 +18,7 @@ import { Ledger } from './platform/ledger.js';
 import { Quarantine } from './platform/quarantine.js';
 import { OutboxStorage } from './platform/queue-storage.js';
 import { Verdicts } from './writes/verdict.js';
+import { WriteEngine } from './writes/engine.js';
 import { SendWindow, type NackStatus } from './writes/send-window.js';
 import { installLocalStorageShim } from './platform/storage.js';
 import { installWebSocketShim, type WebSocketShimOptions } from './platform/websocket.js';
@@ -60,6 +61,8 @@ export interface ApiCtx {
   /** `last_nack` / `outbox_divergent` for /v1/status. */
   nacks?: NackStatus;
   applyPhaseLock: Mutex;
+  /** §8.1 write engine; absent in not_configured. */
+  writes?: WriteEngine;
   coordinator: () => ApiCoordinator | undefined;
   /** Exit through the coordinator (rebuild); before step 6 straight to the supervisor. */
   exit: (code: ExitCode, reason: string) => void;
@@ -73,8 +76,9 @@ type Built = {
   coordinator: {
     halt(reason: string): void;
     getDatabase?(): unknown;
-    getSyncDiagnostics(): { cursor?: number; blobVersion?: number; initialCatchUpSettled: boolean } | null;
+    getSyncDiagnostics(): SyncDiagnostics | null;
   };
+  executeMutation(spec: MutationSpec, onPrepared: () => void): Promise<{ result: unknown }>;
   activate(): Promise<void>;
   rules: { onSocketOpenOrClose(): void };
   haltWith(reason: HaltReason): Promise<void>;
@@ -361,9 +365,17 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     const ledger = new Ledger(dir, (id) => box.currentIds().has(id));
     const sw = new SendWindow({ queueOrder: () => box.queueOrder(), readOnly: config.readOnly });
     sendWindow = sw;
-    // shortcut: no exit 75 after `reordered` yet (Task 11); the latch holds every mutation frame until exit
-    const verdicts = new Verdicts({ ledger, sm, onReordered: () => sw.closeLatch() });
+    // §7.5.5: the latch holds every mutation frame; the rebuild answers the in-flight request before the 75
+    const verdicts = new Verdicts({ ledger, sm, onReordered: () => { sw.closeLatch(); built?.exit(75, 'reordered'); } });
     const quarantine = new Quarantine(dir);
+    const writes = new WriteEngine({
+      sm, ledger, verdicts, applyPhaseLock, dir, quarantine,
+      diagnostics: () => built?.coordinator.getSyncDiagnostics() ?? null,
+      blobCheckPassed: () => blobCheckPassed,
+      run: (spec, onPrepared) => built!.executeMutation(spec, onPrepared),
+      exit: (code, reason) => built!.exit(code, reason),
+      halt,
+    });
     chains.push(box.chain, ledger.chain, quarantine.chain, quarantine.failuresChain);
     try {
       const entries = await box.load(spaceId);
@@ -387,7 +399,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       sm.startupDrain = true;
       sm.set('draining', 'startup_drain');
     }
-    api = await deps.startApi({ ...apiBase, port: config.port, tokens: loaded.secrets.tokens, config, ledger, quarantine, outbox: box });
+    api = await deps.startApi({ ...apiBase, port: config.port, tokens: loaded.secrets.tokens, config, ledger, quarantine, outbox: box, writes });
     // 5. nacked check: admin routes only, no activation, no halts.log entry
     const ids = box.currentIds();
     if (ledger.records().some((r) => r.ops.some((o) => o.state === 'nacked' && ids.has(o.opId)))) {
@@ -412,6 +424,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       outbox: box,
       onMutationAck: (id, version) => verdicts.onMutationAck(id, version),
       writes: { window: sw, ledger, status: nacks },
+      writesInFlight: writes,
       quarantine,
       chains,
       startedAt,

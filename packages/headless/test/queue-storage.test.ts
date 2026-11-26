@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { MutationPayload } from '@budgero/runtime';
-import { OutboxStorage, OutboxRejectedError } from '../src/platform/queue-storage.js';
+import { OutboxStorage, OutboxRejectedError, OutboxWriteError } from '../src/platform/queue-storage.js';
 
 let dir: string;
 let events: string[];
@@ -100,6 +100,16 @@ describe('OutboxStorage', () => {
     events = [];
     await s.save('s1', [m('b')]);
     expect(events).toEqual(['deq:a:drop']);
+  });
+
+  it('a failed outbox.json write rejects OutboxWriteError (cause kept) after the hooks ran', async () => {
+    const s = new OutboxStorage(dir, hooks);
+    const cause = new Error('ENOSPC');
+    vi.spyOn(s.chain, 'write').mockRejectedValueOnce(cause);
+    const err = await s.save('s1', [m('a')]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OutboxWriteError);
+    expect((err as Error).cause).toBe(cause);
+    expect(events).toEqual(['enq:a']);
   });
 
   it('load on a truncated file rejects config:outbox.json', async () => {

@@ -22,9 +22,9 @@ export function trackLiveSince(ctx: ApiCtx): void {
   });
 }
 
-/** Exits 75 / 77 in the supervisor's rebuilds.log within 24 h; malformed lines skipped. */
-export async function countRebuilds(dir: string, now = Date.now()): Promise<{ rebuilds: number; restores: number }> {
-  const out = { rebuilds: 0, restores: 0 };
+/** rebuilds.log (supervisor-written): 75/77 within 24 h, 76 within 10 min (§7.6 write 429); malformed lines skipped. */
+export async function countRebuilds(dir: string, now = Date.now()): Promise<{ rebuilds: number; restores: number; applyThrows10m: number }> {
+  const out = { rebuilds: 0, restores: 0, applyThrows10m: 0 };
   let text: string;
   try {
     text = await readFile(join(dir, 'rebuilds.log'), 'utf8');
@@ -46,6 +46,7 @@ export async function countRebuilds(dir: string, now = Date.now()): Promise<{ re
     if (!(Date.parse(e.ts) >= now - DAY_MS)) continue;
     if (e.code === 75) out.rebuilds++;
     else if (e.code === 77) out.restores++;
+    else if (e.code === 76 && Date.parse(e.ts) >= now - 600_000) out.applyThrows10m++;
   }
   return out;
 }

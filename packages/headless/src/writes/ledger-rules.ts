@@ -17,7 +17,7 @@ export type Decision =
   | { kind: 'wait'; opIds: string[] }
   | { kind: 'reexecute'; fromIndex: number }; // fromIndex is 0-based (ops[] index); opIdFor's i is 1-based
 
-function body(rec: LedgerRecord, extra: Partial<WriteAnswer> = {}): WriteAnswer {
+export function answerBody(rec: LedgerRecord, extra: Partial<WriteAnswer> = {}): WriteAnswer {
   const ops: WriteAnswer['ops'] = rec.ops.map((o) => {
     const r: WriteAnswer['ops'][number] = { id: o.opId, state: o.state, version: o.version ?? null };
     if (o.state === 'acked') {
@@ -51,18 +51,18 @@ export function decide(rec: LedgerRecord | undefined, hash: string): Decision {
   if (!rec) return { kind: 'proceed' };
   if (rec.bodyHash !== hash) return { kind: 'key_reuse' };
   const has = (s: string) => rec.ops.some((o) => o.state === s);
-  if (has('dropped')) return { kind: 'answer', status: 409, body: body(rec, { error: 'dropped' }) };
-  if (has('unknown')) return { kind: 'answer', status: 202, body: body(rec, { status: 'unknown' }) };
-  if (has('nacked')) return { kind: 'answer', status: 202, body: body(rec, { status: 'blocked' }) };
-  if (rec.ops.length === 0 || rec.ops[0].state === 'failed') return { kind: 'answer', status: 422, body: body(rec, { error: 'failed' }) };
+  if (has('dropped')) return { kind: 'answer', status: 409, body: answerBody(rec, { error: 'dropped' }) };
+  if (has('unknown')) return { kind: 'answer', status: 202, body: answerBody(rec, { status: 'unknown' }) };
+  if (has('nacked')) return { kind: 'answer', status: 202, body: answerBody(rec, { status: 'blocked' }) };
+  if (rec.ops.length === 0 || rec.ops[0].state === 'failed') return { kind: 'answer', status: 422, body: answerBody(rec, { error: 'failed' }) };
   const acked = (s: string) => s === 'acked';
   if (rec.ops.every((o) => acked(o.state))) {
-    return { kind: 'answer', status: 200, body: body(rec, rec.partial ? { partial: true } : {}) };
+    return { kind: 'answer', status: 200, body: answerBody(rec, rec.partial ? { partial: true } : {}) };
   }
   const queued = rec.ops.filter((o) => o.state === 'queued').map((o) => o.opId);
   if (queued.length) return { kind: 'wait', opIds: queued };
   if (has('failed') || has('skipped')) {
-    return { kind: 'answer', status: 200, body: body(rec, { partial: true }) };
+    return { kind: 'answer', status: 200, body: answerBody(rec, { partial: true }) };
   }
   // only acked + intent remain
   return { kind: 'reexecute', fromIndex: rec.ops.findIndex((o) => o.state === 'intent') };

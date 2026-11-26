@@ -4,8 +4,10 @@ import {
   NoAcceptedSpacesError,
   NoWorkspaceToActivateError,
   RuntimeCoordinator,
+  type MutationSpec,
   type RuntimeCoordinatorDeps, type SpaceActivationOutcome, type SpaceSummary,
 } from '@budgero/runtime';
+import { runMutationPipeline } from '@shared/mutations/pipeline';
 import { executeMutationOp, getUndoSpec, getInvalidatesForOp, isUnrecordedOp } from '@shared/mutations/op-code-registry';
 import { crashAt } from '../crash-points.js';
 import type { HaltReason } from '../exit-codes.js';
@@ -48,6 +50,8 @@ export interface CoordinatorCtx {
   quarantine: Quarantine;
   chains: FileChain[];
   startedAt: number;
+  /** The write engine's step-5 hooks for the rebuild (§7.6); absent ⇒ no request ever waits. */
+  writesInFlight?: { answerInFlight(): Promise<void>; waitLandedDequeues(ms: number): Promise<void> };
   /** Test seam; defaults to rebuild(). */
   rebuild?: (ctx: RebuildCtx) => Promise<never>;
 }
@@ -67,7 +71,8 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
     dir,
     startedAt: ctx.startedAt,
     outboxSize,
-    answerInFlight: async () => {}, // M1 is read-only: no request ever waits in step 5
+    answerInFlight: () => ctx.writesInFlight?.answerInFlight() ?? Promise.resolve(),
+    waitLandedDequeues: (ms) => ctx.writesInFlight?.waitLandedDequeues(ms) ?? Promise.resolve(),
   };
 
   /**
@@ -251,5 +256,9 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
     }
   };
 
-  return { coordinator, activate, rules, deps, haltWith, exit };
+  // §8.1.4: a REST op goes through the app's own pipeline, with no continuous rules (M1 constraint)
+  const executeMutation = (spec: MutationSpec, onPrepared: () => void) =>
+    runMutationPipeline(spec, { coordinator, services: () => servicesFor(currentDb!), runContinuousRules: false, onPrepared });
+
+  return { coordinator, activate, rules, deps, haltWith, exit, executeMutation };
 }
