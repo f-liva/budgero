@@ -7,7 +7,7 @@ import { ConfigError } from './errors.js';
 import type { HaltReason } from './exit-codes.js';
 import { clearExitInfo, writeExitInfo } from './exit-info.js';
 import { Mutex } from './locks.js';
-import { acquireWorkerLock, realLockMe } from './single-instance.js';
+import { acquireWorkerLock, realLockMe, type LockMe } from './single-instance.js';
 import { log } from './logging.js';
 import { StateMachine, type ExitCode } from './state.js';
 import { BUNDLED_VERSION } from './version.js';
@@ -92,6 +92,8 @@ export interface MainDeps {
   startApi: (ctx: ApiCtx) => Promise<ApiServer>;
   exit: (code: number) => never;
   now: () => number;
+  /** worker.lock identity and clock (tests inject a virtual sleep). */
+  lockMe: () => LockMe;
 }
 
 export const defaultDeps: MainDeps = {
@@ -101,6 +103,7 @@ export const defaultDeps: MainDeps = {
   startApi,
   exit: (code) => process.exit(code),
   now: () => Date.now(),
+  lockMe: realLockMe,
 };
 
 const REFRESH_LEAD_MS = 5 * 60_000;
@@ -314,7 +317,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     installLocalStorageShim();
     let loaded: Awaited<ReturnType<typeof loadConfig>>;
     try {
-      workerLock = await acquireWorkerLock(dir, realLockMe());
+      workerLock = await acquireWorkerLock(dir, deps.lockMe());
       loaded = await loadConfig(dir, process.getuid!());
     } catch (e) {
       if (e instanceof ConfigError) return exitNow(1, e.reason, 0);

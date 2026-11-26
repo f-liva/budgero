@@ -591,7 +591,11 @@ describe('single instance', () => {
   it('lock held by another host: exit 1 with exit-info config:locked', async () => {
     await configure();
     await writeFile(join(dir, 'worker.lock'), JSON.stringify({ hostname: 'other-host', pid: 1, heartbeatAt: Date.now() }));
-    const { h } = await start();
+    // a live holder on another host keeps its heartbeat fresh while we wait (virtual clock)
+    let clock = Date.now();
+    const lockMe = () => ({ hostname: 'me', pid: 2, now: () => clock, isAlive: () => false,
+      sleep: async (ms: number) => { clock += ms; await writeFile(join(dir, 'worker.lock'), JSON.stringify({ hostname: 'other-host', pid: 1, heartbeatAt: clock })); } });
+    const { h } = await start([], { lockMe });
     await h.ready;
     expect(exitCodes).toEqual([1]);
     expect(readExitInfo(dir)).toMatchObject({ reason: 'config:locked' });
