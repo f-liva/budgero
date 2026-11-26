@@ -283,9 +283,11 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     onMutationSent: () => crashAt('after_send_before_ack', outboxSize()),
     onFrameIn: (frame: WsMessage) => {
       if (frame.type === 'mutation_applied' || frame.mutations?.length) crashAt('ws_before_apply');
-      // the 77 follows from beforeRestore({reason:'out_of_band'})
+      // §7.5.4 out-of-band row: the 77 is decided here, not on beforeRestore: upstream skips a download within
+      // 5 s of the last one and retries 5.5 s later, and the in-flight request must answer 202 at once (§12.2)
       if (frame.type === 'sync_state_changed' && frame.out_of_band === true && typeof frame.version === 'number' && frame.version > blobVersion()) {
         sm.set('draining', 'out_of_band');
+        built!.exit(77, 'out_of_band');
       }
     },
   });

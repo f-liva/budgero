@@ -447,14 +447,17 @@ describe('websocket wiring', () => {
     expect(http.getDatabaseState.mock.calls.length - before).toBe(2);
   });
 
-  it('out_of_band frame ⇒ draining', async () => {
+  it('out_of_band frame ⇒ draining and exit 77 at once', async () => {
     await configure();
     const { h } = await start();
     await h.ready;
     ws.onFrameIn({ type: 'sync_state_changed', version: 3, out_of_band: true } as WsMessage);
     expect(h.sm.state).not.toBe('draining'); // not newer than blobVersion 5
+    expect(calls.filter((c) => c.startsWith('exit:'))).toEqual([]);
     ws.onFrameIn({ type: 'sync_state_changed', version: 6, out_of_band: true } as WsMessage);
     expect(h.sm.state).toBe('draining');
+    // the 77 is decided on the frame: upstream's own restore may wait 5.5 s (a download ran < 5 s ago)
+    expect(calls.filter((c) => c.startsWith('exit:'))).toEqual(['exit:77:out_of_band']);
   });
 
   it('onUpgradeStatus 401 twice ⇒ auth_failed (first one refreshes the token)', async () => {
