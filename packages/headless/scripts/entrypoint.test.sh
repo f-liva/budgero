@@ -234,4 +234,36 @@ wait_for launched 3 || fail "worker not relaunched after restart"
 expect_live 3
 echo "ok - $NAME"
 
+begin "down-mode port follows config.json port"
+mkdir -p "$T/tmp"
+conf_port() { sed -n 's#^P:/healthz:http://127.0.0.1:\([0-9]*\)/.*#\1#p' "$T"/tmp/*/httpd.conf 2>/dev/null | head -n 1; }
+down_port() { # [entrypoint args] -> port written to httpd.conf (no --port unless given)
+  rm -rf "$T/tmp"; mkdir -p "$T/tmp"; rm -f "$D/supervisor-state" "$D/exit-queue" "$D/launches"
+  queue 1
+  TMPDIR=$T/tmp "$SH" "$HERE/entrypoint.sh" --config-dir "$D" --backoff-ms 10 --worker "sh $HERE/stub-worker.sh" \
+    --cgi-dir "$HERE" "$@" >> "$T/out.log" 2>&1 &
+  SUP=$!
+  wait_for halted || fail "supervisor did not stay down"
+  wait_for conf_port >/dev/null || fail "no httpd.conf written"
+  conf_port
+  stop_sup
+}
+printf '{"port":9123}' > "$D/config.json"
+[ "$(down_port)" = 9123 ] || fail "config port 9123 not used, got $(conf_port)"
+if [ "$HAS_BUSYBOX" = 1 ]; then
+  PORT=9123; queue 1
+  TMPDIR=$T/tmp "$SH" "$HERE/entrypoint.sh" --config-dir "$D" --backoff-ms 10 --worker "sh $HERE/stub-worker.sh" --cgi-dir "$HERE" >> "$T/out.log" 2>&1 &
+  SUP=$!
+  expect_http /healthz 503 test
+  stop_sup
+fi
+[ "$(down_port --port 9000)" = 9000 ] || fail "--port did not override config"
+printf '{"port":"abc"}' > "$D/config.json"
+[ "$(down_port)" = 8787 ] || fail "non-integer port: want 8787"
+printf '{"port":70000}' > "$D/config.json"
+[ "$(down_port)" = 8787 ] || fail "out-of-range port: want 8787"
+rm -f "$D/config.json"
+[ "$(down_port)" = 8787 ] || fail "missing config: want 8787"
+echo "ok - $NAME"
+
 echo "all supervisor tests passed (busybox httpd: $([ "$HAS_BUSYBOX" = 1 ] && echo yes || echo no))"

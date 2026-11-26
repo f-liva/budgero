@@ -7,7 +7,7 @@
 D=/lzcapp/var/headless
 BACKOFF_MS=5000
 WORKER='node /app/dist/headless.mjs'
-PORT=8787
+PORT=''
 CGI_DIR=/app/cgi
 BACKOFF_CAP_MS=300000
 MAX_CONSECUTIVE_78=20
@@ -26,6 +26,10 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
+if [ -z "$PORT" ]; then # down mode listens where the worker would: config.json "port", else 8787
+  PORT=$(node -e 'try{const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port;if(Number.isInteger(p)&&p>=1&&p<=65535)console.log(p)}catch{}' "$D/config.json" 2>/dev/null)
+  PORT=${PORT:-8787}
+fi
 LOG="$D/rebuilds.log"
 STATE="$D/supervisor-state"
 export HEADLESS_CONFIG_DIR="$D"
