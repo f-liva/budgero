@@ -2,6 +2,21 @@
 
 Headless Node client for Budgero (peer of the web app). Design: `docs/superpowers/specs/2026-11-24-budgero-headless-client-design.md` in lzc-budgero; REST API: [docs/api.md](docs/api.md).
 
+## Status (milestone 2, 26/11/2026)
+
+Reads (M1) and writes (M2) are done; the fork tag `headless-v1.22.1-2` and the image `fliva/budgero-headless:1.22.1-2` are local only until the push is approved.
+
+Write routes (role `write`, `Idempotency-Key` required, amounts in milliunits; full table and answer codes in [docs/api.md](docs/api.md#writes-milestone-2)):
+
+- `POST /v1/ops/{op}` (any op allowed by its tier, see `GET /v1/ops`)
+- `POST /v1/transactions`, `PATCH /v1/transactions/{id}`, `DELETE /v1/transactions/{id}`
+- `POST /v1/transfers`
+- `PUT /v1/months/{YYYY-MM}/categories/{id}/assigned`, `POST /v1/months/{YYYY-MM}/move`
+
+**Enabling writes**: set `"readOnly": false` in `config.json` and give a token the `write` (or `admin`) role. With `readOnly: true` the send window refuses every mutation frame, and a start that finds a non-empty outbox exits 1 `outbox_in_readonly`. Ops of the `destructive` tier (e.g. `transactions.deleteBatch`, `accounts.delete`) also need `"allowDestructive": true`, else `403 policy`.
+
+The end-to-end benches against a real `budgero/budgero:v1.22.1` (M1 and M2 scenarios, how to run them, last timings) are in [bench/README.md](bench/README.md).
+
 ## Supervisor
 
 `scripts/entrypoint.sh` runs the worker (`node /app/dist/headless.mjs`) as a child, because Lazycat ignores `restart:` policies. After every exit it appends `{ts, code, reason, outbox_size}` to `rebuilds.log` (from the worker's `exit-info`) and decides:
