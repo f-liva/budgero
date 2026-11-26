@@ -70,8 +70,10 @@ export class OutboxStorage implements QueueStorage {
       if (ids.has(id)) continue;
       pending.push(this.hooks.onDequeued(id, this.pendingDrops.has(id) ? 'drop' : 'ack'));
     }
-    await Promise.all(pending);
-    await this.chain.write([...this.others, ...queue]).catch((e: unknown) => { throw new OutboxWriteError(e); });
+    // a hook failure (ledger write) is a failure inside outbox.add as much as the rename is (§7.5.6)
+    const wrap = (e: unknown) => { throw new OutboxWriteError(e); };
+    await Promise.all(pending).catch(wrap);
+    await this.chain.write([...this.others, ...queue]).catch(wrap);
     // only after the write: a failed drop must still report 'drop' on the next save
     for (const id of this.lastSavedIds) if (!ids.has(id)) this.pendingDrops.delete(id);
     this.lastSavedIds = ids;

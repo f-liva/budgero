@@ -39,12 +39,12 @@ export interface EngineDeps {
   halt(reason: HaltReason): Promise<void>;
 }
 
-type InFlight = { key: string; landed: string[]; settle(r: Result): void };
+type InFlight = { key: string; landed: string[]; settle(r: Result | 'all'): void };
 
 /** §8.1: one write request at a time, from the idempotency ledger to the answer. */
 export class WriteEngine {
   private readonly writeLock = new Mutex();
-  private inFlight: InFlight | undefined; // the request in step 5, if any
+  private readonly inFlight = new Set<InFlight>(); // requests waiting on dequeues (step 5 or a ledger wait)
 
   constructor(private readonly d: EngineDeps) {}
 
@@ -52,7 +52,6 @@ export class WriteEngine {
     const hash = bodyHash(req.method, req.path, req.body);
     for (;;) {
       const release = await this.writeLock.acquire();
-      let keep = false;
       try {
         const rec = this.d.ledger.byKey(req.key);
         const d = decide(rec, hash);
@@ -62,43 +61,49 @@ export class WriteEngine {
         if (d.kind !== 'proceed' && this.d.sm.state === 'outbox_blocked') return json(202, answerBody(rec!, { status: 'blocked' }));
         if (d.kind === 'wait') {
           release(); // §8.1.1: other requests run while this one waits on its queued ops
-          const outcome = await this.d.verdicts.waitDequeued(d.opIds, WAIT_MS);
-          if (outcome !== 'all') return this.fromRecord(req.key);
+          const r = await this.track(req.key, d.opIds);
+          if (r !== 'all') return r;
           continue; // dequeued: decide again (an intent op behind them is re-executed)
         }
-        const out = await this.apply(req, hash, rec, d.kind === 'reexecute' ? d.fromIndex : 0);
-        keep = out.keep;
-        return await out.answer;
+        return await this.apply(req, hash, rec, d.kind === 'reexecute' ? d.fromIndex : 0);
       } finally {
-        if (!keep) release(); // an apply throw holds the write lock until exit (§7.5.6)
+        // §7.6: once an exit or a halt is decided the write lock is held until the process ends
+        if (this.d.sm.scheduled === null && this.d.sm.haltReason === undefined) release();
       }
     }
   }
 
-  /** §7.6 rebuild: answer the request still waiting in step 5 at once. */
+  /** §7.6 rebuild: answer every request still waiting on dequeues at once. */
   async answerInFlight(): Promise<void> {
-    const f = this.inFlight;
-    if (f) f.settle(this.fromRecord(f.key));
+    for (const f of [...this.inFlight]) f.settle(this.fromRecord(f.key));
     // shortcut: one macrotask lets the server write the answer before the exit; upgrade to a flush ack from
     // the HTTP layer if responses are ever streamed
     await new Promise((r) => setImmediate(r));
   }
 
-  /** §7.6 rebuild (76): the in-flight request's landed ops dequeue, or `ms` passes. */
+  /** §7.6 rebuild (76): the waiting requests' landed ops dequeue, or `ms` passes. */
   async waitLandedDequeues(ms: number): Promise<void> {
-    const f = this.inFlight;
-    if (f) await this.d.verdicts.waitDequeued(f.landed, ms);
+    await this.d.verdicts.waitDequeued([...this.inFlight].flatMap((f) => f.landed), ms);
+  }
+
+  /** Waits for `landed` to dequeue (30 s), answerable early by answerInFlight; 'all' = every op dequeued. */
+  private track(key: string, landed: string[]): Promise<Result | 'all'> {
+    return new Promise((resolve) => {
+      const f: InFlight = { key, landed, settle: (r) => { this.inFlight.delete(f); resolve(r); } };
+      this.inFlight.add(f);
+      void this.d.verdicts.waitDequeued(landed, WAIT_MS).then((o) => f.settle(o === 'all' ? 'all' : this.fromRecord(key)));
+    });
   }
 
   /** Steps 2–5 under the apply-phase lock; `from` is the first 0-based op index to execute. */
-  private async apply(req: WriteRequest, hash: string, prev: LedgerRecord | undefined, from: number): Promise<{ answer: Promise<Result>; keep: boolean }> {
+  private async apply(req: WriteRequest, hash: string, prev: LedgerRecord | undefined, from: number): Promise<Result> {
     const { sm, ledger, verdicts } = this.d;
     const releaseApply = await this.d.applyPhaseLock.acquire();
     try {
       const closed = this.gate();
-      if (closed) return { answer: Promise.resolve(closed), keep: false };
+      if (closed) return closed;
       if ((await countRebuilds(this.d.dir)).applyThrows10m > APPLY_THROW_LIMIT) {
-        return { answer: Promise.resolve(json(429, { error: 'rebuild_window' })), keep: false };
+        return json(429, { error: 'rebuild_window' });
       }
       const base = Math.max(this.d.diagnostics()!.cursor, verdicts.highestAck());
       const nonce = prev?.nonce ?? newNonce();
@@ -136,28 +141,15 @@ export class WriteEngine {
         r.ops[fail.i]!.state = fail.phase === 'outbox' ? 'unknown' : 'failed';
         for (const o of r.ops.slice(fail.i + 1)) o.state = 'skipped';
         if (fail.i > 0) r.partial = true;
-        await ledger.upsert(r);
-        if (fail.phase === 'outbox') {
-          void this.d.halt('outbox_write_failed');
-          return { answer: Promise.resolve(json(202, answerBody(r, { status: 'unknown' }))), keep: false };
-        }
+        // the consequence is decided before the write, so a failing ledger write cannot skip it
+        if (fail.phase === 'outbox') void this.d.halt('outbox_write_failed');
+        if (fail.phase === 'apply') this.d.exit(76, 'apply_throw'); // the rebuild waits for the apply-phase lock
+        await ledger.upsert(r).catch((err) => log('error', 'ledger failure write failed', { record: req.key, err })); // memory is updated
+        if (fail.phase === 'outbox') return json(202, answerBody(r, { status: 'unknown' }));
       }
       // armed before the apply-phase lock is released, so a rebuild waiting on it finds this request
-      const answer = new Promise<Result>((resolve) => {
-        const f: InFlight = {
-          key: req.key,
-          landed,
-          settle: (r) => {
-            if (this.inFlight === f) this.inFlight = undefined;
-            resolve(r);
-          },
-        };
-        this.inFlight = f;
-        void verdicts.waitDequeued(landed, WAIT_MS).then(() => f.settle(this.fromRecord(req.key)));
-      });
-      const keep = fail?.phase === 'apply';
-      if (keep) this.d.exit(76, 'apply_throw');
-      return { answer, keep };
+      // returned, not awaited: the finally releases the apply-phase lock now, not after the dequeue wait
+      return this.track(req.key, landed).then((r) => (r === 'all' ? this.fromRecord(req.key) : r));
     } finally {
       releaseApply();
     }

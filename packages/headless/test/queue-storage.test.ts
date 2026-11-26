@@ -147,7 +147,9 @@ describe('OutboxStorage', () => {
     await s.save('s1', [m('a')]);
     const before = await readFile(file(), 'utf8');
     fail = true;
-    await expect(s.save('s1', [])).rejects.toThrow('ledger down');
+    const err = await s.save('s1', []).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OutboxWriteError); // a hook failure is a failure inside outbox.add (§7.5.6)
+    expect(((err as Error).cause as Error).message).toBe('ledger down');
     expect(await readFile(file(), 'utf8')).toBe(before);
     expect([...s.currentIds()]).toEqual(['a']); // the dequeue is reported again on the next save
   });

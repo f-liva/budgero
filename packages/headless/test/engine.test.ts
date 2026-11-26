@@ -55,6 +55,19 @@ const req = (ops: string[], key = 'key-0000000000000001', creates: boolean[] = [
   ops: ops.map((op, i) => ({ op, args: { n: i }, create: creates[i] ?? false })),
 });
 const rec = (key = 'key-0000000000000001') => ledger.byKey(key);
+/** A later request never gets past the global write lock (it would answer 503 at once otherwise). */
+const writeLockHeld = async () => {
+  let done = false;
+  void engine.execute(req(['z'], 'key-0000000000000009')).then(() => { done = true; });
+  await new Promise((r) => setTimeout(r, 20));
+  return !done;
+};
+/** The n-th ledger upsert (1-based) updates memory and then rejects, as a full disk would. */
+const failUpsert = (n: number) => {
+  const orig = ledger.upsert.bind(ledger);
+  let calls = 0;
+  vi.spyOn(ledger, 'upsert').mockImplementation((r) => (++calls === n ? orig(r).then(() => { throw new Error('ENOSPC'); }) : orig(r)));
+};
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'bh-engine-'));
@@ -72,7 +85,12 @@ beforeEach(async () => {
   diag = { cursor: 10, catchUpInProgress: false, pendingCount: 0, connected: true, receiveIdle: true };
   blob = true;
   blocking = false;
-  engine = new WriteEngine({
+  engine = build();
+});
+/** An engine over the current sm/ledger/verdicts (called again after a simulated restart). */
+function build(): WriteEngine {
+  const exit = (code: ExitCode, reason: string) => { if (sm.scheduleExit(code, reason)) exits.push([code, reason]); };
+  return new WriteEngine({
     sm, ledger, verdicts, applyPhaseLock, dir,
     quarantine: { blocking: () => blocking },
     diagnostics: () => diag,
@@ -81,7 +99,7 @@ beforeEach(async () => {
     exit,
     halt: async (r) => { halts.push(r); sm.halt(r as never); },
   });
-});
+}
 afterEach(async () => {
   vi.useRealTimers();
   await ledger.chain.settled();
@@ -190,6 +208,24 @@ describe('WriteEngine execution', () => {
     expect(second).toBe(false);
   });
 
+  it('apply throw, then the failure ledger write rejects => exit 76 still scheduled, write lock held', async () => {
+    behaviour.a = 'apply_throw';
+    failUpsert(2); // 1 = intent, 2 = failed/skipped
+    const r = await engine.execute(req(['a', 'b']));
+    expect(r.status).toBe(422);
+    expect(exits).toEqual([[76, 'apply_throw']]);
+    expect(await writeLockHeld()).toBe(true);
+  });
+
+  it('outbox write failure, then the ledger write rejects => halt outbox_write_failed, write lock held', async () => {
+    behaviour.a = 'outbox_throw';
+    failUpsert(2);
+    const r = await engine.execute(req(['a']));
+    expect(r).toMatchObject({ status: 202, body: { status: 'unknown' } });
+    expect(halts).toEqual(['outbox_write_failed']);
+    expect(await writeLockHeld()).toBe(true);
+  });
+
   it('apply throw on op 2 => 200 partial after op 1 ack, exit 76', async () => {
     behaviour.b = 'apply_throw';
     const p = engine.execute(req(['a', 'b']));
@@ -205,7 +241,7 @@ describe('WriteEngine execution', () => {
   it('apply throw on op 2: the rebuild waits landed dequeues, then answers 202 pending if op 1 never acked', async () => {
     behaviour.b = 'apply_throw';
     const p = engine.execute(req(['a', 'b']));
-    await until(() => exits.length === 1);
+    await until(() => exits.length === 1 && !applyPhaseLock.held); // the rebuild first waits for the apply-phase lock
     await engine.waitLandedDequeues(5); // the rebuild's bounded wait
     await engine.answerInFlight();
     const r = await p;
@@ -231,12 +267,13 @@ describe('WriteEngine execution', () => {
     expect(r.body).toMatchObject({ reordered: true, ops: [{ state: 'acked', result: null, requery: true }] });
     expect(exits).toEqual([[75, 'reordered']]);
     expect(latch).toHaveBeenCalled();
+    expect(await writeLockHeld()).toBe(true); // held from the triggering request until exit (§7.6)
   });
 
   it('timeout => 202 pending, ledger completed later by the observer', async () => {
     vi.useFakeTimers();
     const p = engine.execute(req(['a']));
-    await vi.waitFor(() => expect(rec()?.ops[0]?.state).toBe('queued'));
+    await vi.waitFor(() => expect(rec()?.ops[0]?.state === 'queued' && !applyPhaseLock.held).toBe(true)); // dequeue wait armed
     await vi.advanceTimersByTimeAsync(30_000);
     const r = await p;
     expect(r.status).toBe(202);
@@ -270,6 +307,11 @@ describe('WriteEngine execution', () => {
     await until(() => rec()?.ops[0]?.state === 'queued');
     await ack(0, 12);
     await p;
+    // exit 75 holds the write lock; the retry lands on the relaunched process
+    sm = new StateMachine();
+    sm.state = 'live';
+    verdicts = new Verdicts({ ledger, sm, onReordered: () => {} });
+    engine = build();
     const r = await engine.execute(req(['a'], undefined, [true]));
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ reordered: true, results: [null], ops: [{ result: null, requery: true }] });
@@ -279,7 +321,7 @@ describe('WriteEngine execution', () => {
   it('client socket closed during the wait => op acked in ledger; retry => 200 stored result', async () => {
     vi.useFakeTimers();
     const p = engine.execute(req(['a']));
-    await vi.waitFor(() => expect(rec()?.ops[0]?.state).toBe('queued'));
+    await vi.waitFor(() => expect(rec()?.ops[0]?.state === 'queued' && !applyPhaseLock.held).toBe(true)); // dequeue wait armed
     await vi.advanceTimersByTimeAsync(30_000); // nobody reads this answer
     await p;
     vi.useRealTimers();
@@ -293,7 +335,7 @@ describe('WriteEngine execution', () => {
   it('retry of a queued record waits for the dequeue without the write lock', async () => {
     vi.useFakeTimers();
     const p = engine.execute(req(['a']));
-    await vi.waitFor(() => expect(rec()?.ops[0]?.state).toBe('queued'));
+    await vi.waitFor(() => expect(rec()?.ops[0]?.state === 'queued' && !applyPhaseLock.held).toBe(true)); // dequeue wait armed
     await vi.advanceTimersByTimeAsync(30_000);
     await p;
     vi.useRealTimers();
@@ -331,7 +373,7 @@ describe('WriteEngine execution', () => {
   it('outbox_blocked: a record with queued ops answers 202 blocked', async () => {
     vi.useFakeTimers();
     const p = engine.execute(req(['a']));
-    await vi.waitFor(() => expect(rec()?.ops[0]?.state).toBe('queued'));
+    await vi.waitFor(() => expect(rec()?.ops[0]?.state === 'queued' && !applyPhaseLock.held).toBe(true)); // dequeue wait armed
     await vi.advanceTimersByTimeAsync(30_000);
     await p;
     vi.useRealTimers();
@@ -339,6 +381,21 @@ describe('WriteEngine execution', () => {
     const r = await engine.execute(req(['a']));
     expect(r.status).toBe(202);
     expect(r.body).toMatchObject({ status: 'blocked' });
+  });
+
+  it('a retry waiting on queued ops is answered by answerInFlight: 202 pending with per-op states', async () => {
+    vi.useFakeTimers();
+    const p = engine.execute(req(['a']));
+    await vi.waitFor(() => expect(rec()?.ops[0]?.state === 'queued' && !applyPhaseLock.held).toBe(true)); // dequeue wait armed
+    await vi.advanceTimersByTimeAsync(30_000);
+    await p;
+    vi.useRealTimers();
+    const retry = engine.execute(req(['a']));
+    await new Promise((r) => setTimeout(r, 5));
+    sm.set('draining', 'blob_newer');
+    sm.scheduleExit(77, 'blob_newer');
+    await engine.answerInFlight();
+    expect(await retry).toMatchObject({ status: 202, body: { status: 'pending', ops: [{ state: 'queued' }] } });
   });
 
   it('answerInFlight during a 77 => 202 pending with per-op states', async () => {

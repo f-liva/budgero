@@ -141,7 +141,7 @@ describe('Verdicts', () => {
     v.expect('k', 10, ['a']);
     v.onMutationAck('a', 12);
     vi.spyOn(ledger.chain, 'write').mockRejectedValueOnce(new Error('disk full'));
-    await expect(box.save('s1', [])).rejects.toThrow('disk full');
+    await expect(box.save('s1', [])).rejects.toMatchObject({ name: 'OutboxWriteError', cause: { message: 'disk full' } });
     expect((await persisted('k')).ops[0].state).toBe('queued');
     await box.save('s1', []);
     const r = await persisted('k');
