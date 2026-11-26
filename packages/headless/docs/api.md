@@ -88,7 +88,9 @@ skips them):
   a decrease that `checkFutureOverspending` flags ⇒ `422 field allowOverspend` unless `allowOverspend: true`.
   The generic `POST /v1/ops/monthlyBudgets.upsertAssignment` applies the same checks with no override.
 - move: `amount > 0` (else `field amount`), `from ≠ to` (else `field to`). From a category: its available must
-  be > 0 (else `field amount`), the amount is clamped to it, the future-overspend check runs on the source
+  be > 0 (else `field amount`), the amount is clamped to it (as the app's move does, useCategoryOperations.ts: the answer does not
+  report the clamped amount, a retry answers from the record, so read the month back to see what moved), the
+  future-overspend check runs on the source
   (`allowOverspend`), and the op carries two absolute totals (source assigned − moved, target assigned + moved),
   one when `to` is `rta`. From `rta`: one entry (target + amount), over-assign checked (`allowOverAssign`).
   An id with no row in the month ⇒ `field from|to`.
