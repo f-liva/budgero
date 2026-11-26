@@ -23,3 +23,6 @@ export const newNonce = (): string => randomBytes(32).toString('hex');
 
 /** `i` is the 1-based position in the record. */
 export const opIdFor = (nonce: string, i: number): string => 'hdl_' + sha256hex(`${nonce}#${i}`);
+
+/** Non-reversible log reference for an Idempotency-Key: the key itself never reaches the log. */
+export const keyRef = (key: string): string => sha256hex(key).slice(0, 12);

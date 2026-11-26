@@ -34,6 +34,12 @@ describe('redact suffix match', () => {
     expect(r.headers.authorization).toBe('[redacted]');
     expect([r.mutationId, r.opId, r.version]).toEqual(['m', 'o', 3]);
   });
+
+  it('redacts plural forms too', () => {
+    const r = redact({ tokens: ['a'], passwords: 'p', secrets: { x: 1 }, apiKeys: ['k'], cookies: 'c', record: 'r' }) as any;
+    for (const k of ['tokens', 'passwords', 'secrets', 'apiKeys', 'cookies']) expect(r[k]).toBe('[redacted]');
+    expect(r.record).toBe('r');
+  });
 });
 
 describe('log', () => {

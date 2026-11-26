@@ -8,7 +8,7 @@ import { log } from '../logging.js';
 import type { Ledger, LedgerRecord } from '../platform/ledger.js';
 import { OutboxWriteError } from '../platform/queue-storage.js';
 import type { ExitCode, StateMachine } from '../state.js';
-import { bodyHash, newNonce, opIdFor } from './canonical.js';
+import { bodyHash, keyRef, newNonce, opIdFor } from './canonical.js';
 import { answerBody, decide } from './ledger-rules.js';
 import type { Verdicts } from './verdict.js';
 
@@ -59,7 +59,7 @@ export class WriteEngine {
         const rec = this.d.ledger.byKey(req.key);
         if (rec?.reordered && rec.bodyHash === hash && rec.ops.some((o) => o.state === 'intent')) {
           for (const o of rec.ops) if (o.state === 'intent') o.state = 'skipped'; // one ledger write
-          await this.d.ledger.upsert(rec).catch((err) => log('error', 'ledger skip write failed', { record: req.key, err }));
+          await this.d.ledger.upsert(rec).catch((err) => log('error', 'ledger skip write failed', { record: keyRef(req.key), err }));
         }
         const d = decide(rec, hash);
         if (d.kind === 'key_reuse') return json(422, { error: 'key_reuse' });
@@ -143,7 +143,7 @@ export class WriteEngine {
           const phase = err instanceof OutboxWriteError ? 'outbox' : prepared ? 'apply' : 'prepare';
           // apply left partial writes in memory: no new write may pass the gate (§7.5.6)
           if (phase === 'apply') sm.set('draining', 'apply_throw');
-          log('error', 'write op threw', { record: req.key, opId, index: i + 1, phase, err });
+          log('error', 'write op threw', { record: keyRef(req.key), opId, index: i + 1, phase, err });
           fail = { i, phase };
           break;
         }
@@ -157,7 +157,7 @@ export class WriteEngine {
         // the consequence is decided before the write, so a failing ledger write cannot skip it
         if (fail.phase === 'outbox') void this.d.halt('outbox_write_failed');
         if (fail.phase === 'apply') this.d.exit(76, 'apply_throw'); // the rebuild waits for the apply-phase lock
-        await ledger.upsert(r).catch((err) => log('error', 'ledger failure write failed', { record: req.key, err })); // memory is updated
+        await ledger.upsert(r).catch((err) => log('error', 'ledger failure write failed', { record: keyRef(req.key), err })); // memory is updated
         if (fail.phase === 'outbox') return json(202, answerBody(r, { status: 'unknown' }));
       }
       // armed before the apply-phase lock is released, so a rebuild waiting on it finds this request

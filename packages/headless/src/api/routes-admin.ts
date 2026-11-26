@@ -1,5 +1,6 @@
 import { log } from '../logging.js';
 import type { ApiCtx } from '../startup.js';
+import { keyRef } from '../writes/canonical.js';
 import { json, NOT_FOUND, type Result, type Route } from './result.js';
 
 const conflict = json(409, { error: 'state' });
@@ -23,11 +24,11 @@ async function drop(ctx: ApiCtx, id: string): Promise<Result> {
       await ledger.upsert({ ...rec, ops: rec.ops.map((o) => (dropped.has(o.opId) ? { ...o, state: 'dropped' } : o)) }); // one write
       await outbox.dropIds(ids);
     } catch (err) {
-      log('error', 'admin drop: durable write failed', { err, record: rec.key });
+      log('error', 'admin drop: durable write failed', { err, record: keyRef(rec.key) });
       await ctx.halt('durable_write_failed');
       return json(500, { error: 'durable_write_failed' });
     }
-    log('info', 'admin drop', { record: rec.key, dropped: ids.length });
+    log('info', 'admin drop', { record: keyRef(rec.key), dropped: ids.length });
     ctx.exit(75, 'admin_drop'); // now, not after the answer: a vanished client must not cancel it
     return json(200, { dropped: ids });
   } finally {

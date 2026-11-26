@@ -1,5 +1,6 @@
 import type { MutationPayload } from '@budgero/runtime';
 import { log } from '../logging.js';
+import { keyRef } from './canonical.js';
 import type { Ledger, OpState } from '../platform/ledger.js';
 import type { StateMachine } from '../state.js';
 
@@ -39,7 +40,7 @@ export class Verdicts {
   /** The ops this execution issued, in send order. */
   expect(key: string, base: number, opIds: string[]): void {
     opIds.forEach((id, i) => this.expected.set(id, base + i + 1));
-    log('debug', 'verdict: expecting versions', { record: key, base, count: opIds.length });
+    log('debug', 'verdict: expecting versions', { record: keyRef(key), base, count: opIds.length });
   }
 
   // no await before the upsert: the in-memory verdict, state and callback are synchronous (§7.5.5)
@@ -72,7 +73,7 @@ export class Verdicts {
         o.result = null;
         o.requery = true;
       }
-      log('warn', 'write reordered: a peer mutation was ordered between ours', { record: rec.key, opId: id, version, expected: want });
+      log('warn', 'write reordered: a peer mutation was ordered between ours', { record: keyRef(rec.key), opId: id, version, expected: want });
     }
     const write = this.d.ledger.upsert(rec); // in-memory update is synchronous
     if (reordered) {

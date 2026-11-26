@@ -8,7 +8,7 @@ import { StateMachine, type ExitCode } from '../src/state.js';
 import { Ledger } from '../src/platform/ledger.js';
 import { OutboxWriteError } from '../src/platform/queue-storage.js';
 import { Verdicts } from '../src/writes/verdict.js';
-import { bodyHash } from '../src/writes/canonical.js';
+import { bodyHash, keyRef } from '../src/writes/canonical.js';
 import { WriteEngine, type WriteRequest } from '../src/writes/engine.js';
 
 let dir: string;
@@ -514,5 +514,28 @@ describe('WriteEngine execution', () => {
     const r = await p;
     expect(r.status).toBe(202);
     expect(r.body).toMatchObject({ status: 'pending', ops: [{ state: 'acked', version: 11 }, { state: 'queued' }] });
+  });
+});
+
+describe('WriteEngine logging', () => {
+  it('an Idempotency-Key never appears in the log, only its sha256 reference', async () => {
+    const out: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation(((s: string) => { out.push(s); return true; }) as never);
+    const k1 = 'RECOGNISABLE-key-one-0001';
+    const k2 = 'RECOGNISABLE-key-two-0002';
+    behaviour = { b: 'prepare_throw' };
+    failUpsert(2); // the failure write after op b throws
+    await engine.execute(req(['b'], k2));
+    const p = engine.execute(req(['a'], k1, [true]));
+    await until(() => rec(k1)?.ops[0]?.state === 'queued');
+    await ack(0, 13, k1); // reordered: logs a warning about the record
+    await p;
+    vi.restoreAllMocks();
+    const all = out.join('');
+    expect(all).toContain('write op threw');
+    expect(all).toContain('write reordered');
+    expect(all).not.toContain('RECOGNISABLE');
+    expect(all).toContain(keyRef(k1));
+    expect(keyRef(k1)).toMatch(/^[0-9a-f]{12}$/);
   });
 });

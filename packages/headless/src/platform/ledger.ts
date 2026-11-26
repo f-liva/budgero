@@ -3,6 +3,7 @@ import { deserializeMutation, type MutationPayload } from '@budgero/runtime';
 import { ConfigError } from '../errors.js';
 import { log } from '../logging.js';
 import { FileChain, readJsonOrAbsent } from './files.js';
+import { keyRef } from '../writes/canonical.js';
 
 export type OpState = 'intent' | 'queued' | 'acked' | 'nacked' | 'failed' | 'skipped' | 'dropped' | 'unknown';
 
@@ -124,7 +125,7 @@ export class Ledger {
         if (op.state === 'queued' && !present) {
           if (op.entry) append.push(op.entry);
           else {
-            log('warn', 'ledger: queued op has no stored entry, marking failed', { record: r.key, opId: op.opId });
+            log('warn', 'ledger: queued op has no stored entry, marking failed', { record: keyRef(r.key), opId: op.opId });
             fail = true;
           }
         } else if ((op.state === 'dropped' || op.state === 'acked') && present) {
