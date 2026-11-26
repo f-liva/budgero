@@ -97,7 +97,8 @@ export async function startApi(ctx: ApiCtx): Promise<ApiServer & { port: number 
   server.requestTimeout = 30_000;
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(ctx.port, '0.0.0.0', () => resolve()); // internal Lazycat network
+    // '::' is dual-stack: Lazycat containers resolve localhost and *.lzcapp names to IPv6 first
+    server.listen(ctx.port, '::', () => resolve());
   });
   const port = (server.address() as AddressInfo).port;
   log('info', 'api listening', { port });

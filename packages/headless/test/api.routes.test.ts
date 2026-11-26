@@ -47,6 +47,12 @@ describe('§7.3 route × state table', () => {
     await res.json();
   });
 
+  it('listens on IPv6 loopback too: Lazycat containers resolve localhost to ::1 first', async () => {
+    f = await apiFixture({ state: 'live' });
+    const r = await fetch(`http://[::1]:${f.port}/healthz`);
+    expect(r.status).toBe(200);
+  });
+
   it('reads in bootstrapping after the activation report ⇒ 200 + stale: true', async () => {
     f = await seeded('bootstrapping', true);
     const res = await f.req('GET', '/v1/accounts', READ);

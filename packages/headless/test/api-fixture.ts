@@ -31,6 +31,7 @@ export const record = (key: string, ops: LedgerRecord['ops']): LedgerRecord => (
 
 export interface Fixture {
   ctx: ApiCtx;
+  port: number;
   exits: Array<[number, string]>;
   halts: string[];
   req(method: string, path: string, token?: string, signal?: AbortSignal, init?: { headers?: Record<string, string>; body?: string }): Promise<Response>;
@@ -69,6 +70,7 @@ export async function apiFixture(opts: {
   const server = await startApi(ctx);
   return {
     ctx,
+    port: server.port,
     exits,
     halts,
     req: (method, path, token, signal, init) =>
