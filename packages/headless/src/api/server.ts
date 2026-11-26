@@ -93,6 +93,8 @@ export async function startApi(ctx: ApiCtx): Promise<ApiServer & { port: number 
       },
     );
   });
+  server.headersTimeout = 20_000; // a slow body must not hold a socket for the 300 s default
+  server.requestTimeout = 30_000;
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(ctx.port, '0.0.0.0', () => resolve()); // internal Lazycat network

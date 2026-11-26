@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { ZERO_MILLI } from '@budgero/core/money/index.js';
 import { createHeadlessDatabase } from '../src/platform/database.js';
 import { servicesFor } from '../src/platform/services.js';
+import { CREATE_OPS } from '../src/api/routes-write.js';
 import { Verdicts } from '../src/writes/verdict.js';
 import { WriteEngine } from '../src/writes/engine.js';
 import { bodyHash } from '../src/writes/canonical.js';
@@ -158,5 +159,63 @@ describe('POST /v1/ops/{op}', () => {
     await post(fx, 'transactions.addTransfer', TRANSFER());
     expect(specs).toHaveLength(1);
     expect(specs[0]!.payload.transferId).toBe('recorded-id');
+  });
+
+  const rec = (body: unknown, op: string, state: 'acked' | 'queued' | 'intent', extra: object = {}) => (ledger: Ledger) =>
+    ledger.upsert({
+      key: KEY, bodyHash: bodyHash('POST', `/v1/ops/${op}`, body), nonce: 'n', base: 0, reordered: false, partial: false, generated: {},
+      ops: [{ opId: 'hdl_a', state, ...(state === 'acked' ? { version: 3 } : {}), ...extra }],
+    } as never);
+  const GONE = { id: 999_999 }; // a hard-deleted row: ownership would refuse it
+
+  it('applied delete (acked), same-key retry ⇒ 200 from the record, not 422', async () => {
+    const fx = await setup('live', false, rec(GONE, 'transactions.delete', 'acked'));
+    expect((await post(fx, 'transactions.delete', GONE)).status).toBe(200);
+    expect(specs).toHaveLength(0);
+  });
+
+  it('applied delete (queued), same-key retry ⇒ 202 from the record, not 422', async () => {
+    const fx = await setup('outbox_blocked', false, rec(GONE, 'transactions.delete', 'queued'));
+    expect((await post(fx, 'transactions.delete', GONE)).status).toBe(202);
+  });
+
+  it('outbox_blocked retry with no services ⇒ the record answer, not 503', async () => {
+    f = await apiFixture({
+      state: 'outbox_blocked', over: { config: { ...CONFIG, readOnly: false } },
+      seed: ({ ledger }) => rec(GONE, 'transactions.delete', 'acked')(ledger),
+    });
+    f.ctx.writes = new WriteEngine({
+      sm: f.ctx.sm, ledger: f.ctx.ledger!, verdicts: new Verdicts({ ledger: f.ctx.ledger!, sm: f.ctx.sm, onReordered: () => {} }),
+      applyPhaseLock: f.ctx.applyPhaseLock, dir: f.ctx.dir, quarantine: { blocking: () => false },
+      diagnostics: () => diag, blobCheckPassed: () => true, run: async () => ({ result: null }), exit: () => {}, halt: async () => {},
+    });
+    expect((await post(f, 'transactions.delete', GONE)).status).toBe(200);
+  });
+
+  it('a reexecute (intent record) still runs ownership', async () => {
+    const fx = await setup('live', false, rec(GONE, 'transactions.delete', 'intent'));
+    expect((await post(fx, 'transactions.delete', GONE)).status).toBe(422);
+    expect(specs).toHaveLength(0);
+  });
+
+  it('create ops match the §9 create list', () => {
+    expect([...CREATE_OPS].sort()).toEqual(
+      ['accounts.create', 'categories.create', 'categoryGroups.create', 'recurring.create', 'transactions.add', 'transactions.addTransfer'],
+    );
+  });
+
+  const STATES: HeadlessState[] = ['not_configured', 'bootstrapping', 'draining', 'live', 'outbox_blocked', 'halted', 'shutting_down'];
+  it.each(STATES)('§7.3 transactions.add in %s: new key 503 outside live; an answerable key answers from its record', async (state) => {
+    const ADD = { accountId: acct1, categoryId: null, date: '2026-11-26', outflow: 100, memo: 'm', payee: 'Shop' };
+    if (state === 'not_configured') {
+      f = await apiFixture({ state });
+      expect((await post(f, 'transactions.add', ADD)).status).toBe(503);
+      return;
+    }
+    const fx = await setup(state, false, rec(ADD, 'transactions.add', 'acked', { create: true }));
+    expect((await post(fx, 'transactions.add', ADD)).status).toBe(200);
+    const fresh = await post(fx, 'transactions.add', ADD, 'key-0000000000000002');
+    if (state === 'live') expect(fresh.status).not.toBe(503); // the gate is open: the fake pipeline fails it
+    else expect(fresh.status).toBe(503);
   });
 });
