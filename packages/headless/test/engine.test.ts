@@ -294,6 +294,19 @@ describe('WriteEngine execution', () => {
     expect(await writeLockHeld()).toBe(true); // held from the triggering request until exit (§7.6)
   });
 
+  it('exit scheduled and answered, then a halt cancels the exit ⇒ the write lock is released; a same-key retry answers promptly', async () => {
+    const p = engine.execute(req(['a'], undefined, [true]));
+    await until(() => rec()?.ops[0]?.state === 'queued');
+    await ack(0, 13); // reordered ⇒ exit 75 scheduled, lock kept
+    expect((await p).status).toBe(200);
+    expect(await writeLockHeld()).toBe(true);
+    sm.halt('durable_write_failed'); // clears the scheduled exit: the process never ends on its own
+    let answered = false;
+    const retry = engine.execute(req(['a'], undefined, [true])).then((r) => { answered = true; return r; });
+    await until(() => answered);
+    expect((await retry).status).toBe(200);
+  });
+
   it('timeout => 202 pending, ledger completed later by the observer', async () => {
     vi.useFakeTimers();
     const p = engine.execute(req(['a']));

@@ -75,8 +75,10 @@ export class WriteEngine {
         return await this.apply(req, hash, rec, d.kind === 'reexecute' ? d.fromIndex : 0);
       } finally {
         // §7.6: once an exit is scheduled the write lock is held until the process ends. A halt never exits
-        // (and clears `scheduled`): its gate stays closed and retries still answer from the ledger
+        // (and clears `scheduled`): its gate stays closed and retries still answer from the ledger, so a halt
+        // that cancels the scheduled exit releases the held lock
         if (this.d.sm.scheduled === null) release();
+        else this.d.sm.onStateChange((s) => { if (s === 'halted') release(); });
       }
     }
   }
