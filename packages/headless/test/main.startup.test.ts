@@ -508,3 +508,14 @@ describe('shutdown and fatal paths', () => {
     expect(readExitInfo(dir)?.reason).toBe('config:crash-at');
   });
 });
+
+describe('single instance', () => {
+  it('lock held by another host: exit 1 with exit-info config:locked', async () => {
+    await configure();
+    await writeFile(join(dir, 'worker.lock'), JSON.stringify({ hostname: 'other-host', pid: 1, heartbeatAt: Date.now() }));
+    const { h } = await start();
+    await h.ready;
+    expect(exitCodes).toEqual([1]);
+    expect(readExitInfo(dir)).toMatchObject({ reason: 'config:locked' });
+  });
+});

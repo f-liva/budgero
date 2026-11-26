@@ -7,6 +7,7 @@ import { ConfigError } from './errors.js';
 import type { HaltReason } from './exit-codes.js';
 import { clearExitInfo, writeExitInfo } from './exit-info.js';
 import { Mutex } from './locks.js';
+import { acquireWorkerLock, realLockMe } from './single-instance.js';
 import { log } from './logging.js';
 import { StateMachine, type ExitCode } from './state.js';
 import { BUNDLED_VERSION } from './version.js';
@@ -160,6 +161,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
   let api: ApiServer | undefined;
   let token: string | null = null;
   let stopped = false;
+  let workerLock: { release(): void; stopHeartbeat(): void } | undefined;
   let exiting = false;
   let blobCheckPassed = false;
   let consecutive401 = 0;
@@ -173,6 +175,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
   const aborted = () => stopped || exiting || sm.haltReason !== undefined || sm.scheduled !== null || sm.state === 'shutting_down';
   const exitNow = (code: number, reason: string, outbox_size = outboxSize()): void => {
     exiting = true;
+    workerLock?.release();
     writeExitInfo(dir, { reason, outbox_size, uptime_s: uptime() });
     log('info', 'worker exit', { code, reason });
     deps.exit(code);
@@ -298,6 +301,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     installLocalStorageShim();
     let loaded: Awaited<ReturnType<typeof loadConfig>>;
     try {
+      workerLock = await acquireWorkerLock(dir, realLockMe());
       loaded = await loadConfig(dir, process.getuid!());
     } catch (e) {
       if (e instanceof ConfigError) return exitNow(1, e.reason, 0);
@@ -445,6 +449,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
 
   async function stop(): Promise<void> {
     stopped = true;
+    workerLock?.stopHeartbeat();
     clearTimeout(refreshTimer);
     clearInterval(settleTimer);
     for (const t of sleeps) clearTimeout(t);
