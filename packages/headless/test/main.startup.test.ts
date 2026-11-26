@@ -141,6 +141,16 @@ describe('startup order', () => {
     expect(fake!.ctx.chains).toHaveLength(4);
   });
 
+  it("core's relative FX fetch (/api/...) resolves against config.url", async () => {
+    const seen: string[] = [];
+    globalThis.fetch = (async (u: string | URL | Request) => { seen.push(String(u)); return new Response('{}'); }) as typeof fetch;
+    await configure();
+    const { h } = await start();
+    await h.ready;
+    await fetch('/api/v1/exchange-rates?base=USD&symbols=EUR');
+    expect(seen).toEqual(['http://budgero.test/api/v1/exchange-rates?base=USD&symbols=EUR']);
+  });
+
   it('a failing halts.log trim does not stop startup', async () => {
     await configure();
     await mkdir(join(dir, 'halts.log')); // readFile -> EISDIR

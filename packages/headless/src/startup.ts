@@ -12,7 +12,7 @@ import { log } from './logging.js';
 import { StateMachine, type ExitCode } from './state.js';
 import { BUNDLED_VERSION } from './version.js';
 import type { FileChain } from './platform/files.js';
-import { classifyFailure, HeadlessHttp } from './platform/http.js';
+import { classifyFailure, HeadlessHttp, installFetchBaseUrl } from './platform/http.js';
 import { recordHalt, trimHalts } from './platform/halts.js';
 import { Ledger } from './platform/ledger.js';
 import { Quarantine } from './platform/quarantine.js';
@@ -414,6 +414,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
     const origin = process.env.BUDGERO_ORIGIN ?? new URL(config.url).origin;
     http = deps.http({ baseUrl: config.url, origin, getToken: () => token });
     deps.installWebSocketShim(wsOptions(origin, config.readOnly));
+    installFetchBaseUrl(config.url); // core's FX fetch is relative (`/api/v1/exchange-rates`): without a base it throws and the rate is lost
     built = deps.buildCoordinator({
       dir,
       baseUrl: config.url,
