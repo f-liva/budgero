@@ -218,13 +218,16 @@ describe('WriteEngine execution', () => {
     expect(await writeLockHeld()).toBe(true);
   });
 
-  it('outbox write failure, then the ledger write rejects => halt outbox_write_failed, write lock held', async () => {
+  it('outbox write failure, then the ledger write rejects => halt outbox_write_failed; retries still answered', async () => {
     behaviour.a = 'outbox_throw';
     failUpsert(2);
     const r = await engine.execute(req(['a']));
     expect(r).toMatchObject({ status: 202, body: { status: 'unknown' } });
     expect(halts).toEqual(['outbox_write_failed']);
-    expect(await writeLockHeld()).toBe(true);
+    // a halt never exits: the write lock is released, the same key answers from the record, a new key 503
+    expect(await engine.execute(req(['a']))).toMatchObject({ status: 202, body: { status: 'unknown' } });
+    expect(await engine.execute(req(['a'], 'key-0000000000000002'))).toEqual({ status: 503, body: { error: 'not_ready' } });
+    expect(specs).toHaveLength(1);
   });
 
   it('apply throw on op 2 => 200 partial after op 1 ack, exit 76', async () => {

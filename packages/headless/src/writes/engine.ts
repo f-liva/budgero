@@ -65,14 +65,15 @@ export class WriteEngine {
         if (d.kind !== 'proceed' && this.d.sm.state === 'outbox_blocked') return json(202, answerBody(rec!, { status: 'blocked' }));
         if (d.kind === 'wait') {
           release(); // §8.1.1: other requests run while this one waits on its queued ops
-          const r = await this.track(req.key, d.opIds);
+          const r = await this.track(req.key, d.opIds, false);
           if (r !== 'all') return r;
           continue; // dequeued: decide again (an intent op behind them is re-executed)
         }
         return await this.apply(req, hash, rec, d.kind === 'reexecute' ? d.fromIndex : 0);
       } finally {
-        // §7.6: once an exit or a halt is decided the write lock is held until the process ends
-        if (this.d.sm.scheduled === null && this.d.sm.haltReason === undefined) release();
+        // §7.6: once an exit is scheduled the write lock is held until the process ends. A halt never exits
+        // (and clears `scheduled`): its gate stays closed and retries still answer from the ledger
+        if (this.d.sm.scheduled === null) release();
       }
     }
   }
@@ -85,17 +86,20 @@ export class WriteEngine {
     await new Promise((r) => setImmediate(r));
   }
 
-  /** §7.6 rebuild (76): the waiting requests' landed ops dequeue, or `ms` passes. */
+  /** §7.6 rebuild (76): the triggering request's landed ops dequeue, or `ms` passes. */
   async waitLandedDequeues(ms: number): Promise<void> {
     await this.d.verdicts.waitDequeued([...this.inFlight].flatMap((f) => f.landed), ms);
   }
 
-  /** Waits for `landed` to dequeue (30 s), answerable early by answerInFlight; 'all' = every op dequeued. */
-  private track(key: string, landed: string[]): Promise<Result | 'all'> {
+  /**
+   * Waits for `opIds` to dequeue (30 s), answerable early by answerInFlight; 'all' = every op dequeued.
+   * `executed`: ops this process just landed, which the 76 rebuild waits for (a ledger waiter's are not).
+   */
+  private track(key: string, opIds: string[], executed: boolean): Promise<Result | 'all'> {
     return new Promise((resolve) => {
-      const f: InFlight = { key, landed, settle: (r) => { this.inFlight.delete(f); resolve(r); } };
+      const f: InFlight = { key, landed: executed ? opIds : [], settle: (r) => { this.inFlight.delete(f); resolve(r); } };
       this.inFlight.add(f);
-      void this.d.verdicts.waitDequeued(landed, WAIT_MS).then((o) => f.settle(o === 'all' ? 'all' : this.fromRecord(key)));
+      void this.d.verdicts.waitDequeued(opIds, WAIT_MS).then((o) => f.settle(o === 'all' ? 'all' : this.fromRecord(key)));
     });
   }
 
@@ -153,7 +157,7 @@ export class WriteEngine {
       }
       // armed before the apply-phase lock is released, so a rebuild waiting on it finds this request
       // returned, not awaited: the finally releases the apply-phase lock now, not after the dequeue wait
-      return this.track(req.key, landed).then((r) => (r === 'all' ? this.fromRecord(req.key) : r));
+      return this.track(req.key, landed, true).then((r) => (r === 'all' ? this.fromRecord(req.key) : r));
     } finally {
       releaseApply();
     }
