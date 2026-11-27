@@ -105,6 +105,15 @@ describe('POST /v1/ops/{op}', () => {
     expect(fx.ctx.ledger!.byKey(KEY)).toBeUndefined();
   });
 
+  it('transactions.add without date ⇒ 422 schema date before the engine runs, no ledger record', async () => {
+    const fx = await setup('live');
+    const r = await post(fx, 'transactions.add', { accountId: acct1, outflow: 5, payee: 'Shop' });
+    expect(r.status).toBe(422);
+    expect(await r.json()).toEqual({ error: 'schema', field: 'date' });
+    expect(specs).toHaveLength(0);
+    expect(fx.ctx.ledger!.byKey(KEY)).toBeUndefined();
+  });
+
   it('read token ⇒ 403 role', async () => {
     const fx = await setup('live');
     expect((await post(fx, 'payees.add', PAYEE, KEY, READ)).status).toBe(403);

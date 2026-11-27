@@ -43,9 +43,10 @@ const ALWAYS_REJECTED = new Set([
 const id = (kind: RefKind): Field => ({ id: kind });
 const idOrNull = (kind: RefKind): Field => ({ id: kind, null: true });
 
-// transactions.ts:581-612 addTransactionFromArgs (one row); spec §9 key set.
+// transactions.ts:581-612 addTransactionFromArgs (one row); spec §9 key set. date required: core's
+// assertTransactionDate (core utils/date.ts:75) throws in apply on a missing one, a 76 rebuild for a 422.
 const TX_LEG: Shape = {
-  accountId: id('account'), categoryId: idOrNull('category'), date: 'date', time: 'str', inflow: 'amount',
+  accountId: id('account'), categoryId: idOrNull('category'), 'date!': 'date', time: 'str', inflow: 'amount',
   outflow: 'amount', memo: 'str', payee: 'str', labelId: idOrNull('label'), cleared: 'bool',
 };
 // transactions.ts:620-671 normalizePushSplits + shared.ts:59-62 readReceivedAmount; spec §9 key set.

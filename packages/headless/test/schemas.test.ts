@@ -229,6 +229,10 @@ describe('argument-guard completeness (spec §9)', () => {
     { guard: 'rules.execute 501 transactionIds', op: 'rules.execute', args: { ruleId: 1, options: { transactionIds: Array.from({ length: 501 }, (_, i) => i + 1) } }, field: 'options.transactionIds' },
     { guard: 'rules.execute no options', op: 'rules.execute', args: { ruleId: 1 }, field: 'options' },
     { guard: 'rules.execute continuous trigger', op: 'rules.execute', args: { ruleId: 1, options: { transactionIds: [1], trigger: 'continuous' } }, field: 'options.trigger' },
+    // required by core: assertTransactionDate throws in apply on a missing date (core utils/date.ts:75, NAS 27/11/2026 exit 76)
+    { guard: 'transactions.add date omitted', op: 'transactions.add', args: (({ date: _d, ...a }) => a)(ADD), field: 'date' },
+    { guard: 'addTransfer source.date omitted', op: 'transactions.addTransfer', args: { source: { accountId: 1, outflow: 1 }, destination: DEST }, field: 'source.date' },
+    { guard: 'addTransfer destination.date omitted', op: 'transactions.addTransfer', args: { source: LEG, destination: { accountId: 2, inflow: 1 } }, field: 'destination.date' },
     // misc closed-set guards
     { guard: 'payees.rename newPayeeId', op: 'payees.rename', args: { oldName: 'a', newName: 'b', newPayeeId: 3 }, field: 'newPayeeId' },
     { guard: 'unknown key', op: 'transactions.add', args: { ...ADD, bogus: 1 }, field: 'bogus' },
