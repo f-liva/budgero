@@ -65,6 +65,9 @@ async function dispatch(ctx: ApiCtx, req: IncomingMessage): Promise<Result> {
   const token = matchToken(req.headers.authorization, ctx.tokens);
   if (!token) return json(401, { error: 'unauthorized' });
   if (!roleAllows(token.role, NEED[kind])) return json(403, { error: 'role' });
+  // §7.8: read-only has no write routes. Without this a write applied in memory, queued unsendable (send-window
+  // refuses it) and the next start exited 1 outbox_in_readonly. After auth, so a bad token is still a 401.
+  if (kind === 'write' && ctx.config?.readOnly) return json(403, { error: 'read_only' });
   if (kind === 'write' && !route) return NOT_READY;
   if (kind === 'read' && !readsOpen(ctx)) return NOT_READY;
   if (kind === 'admin') {

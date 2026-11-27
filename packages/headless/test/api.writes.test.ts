@@ -114,6 +114,31 @@ describe('POST /v1/ops/{op}', () => {
     expect(fx.ctx.ledger!.byKey(KEY)).toBeUndefined();
   });
 
+  it('readOnly (spec §7.8 "no write routes"): every write route ⇒ 403 read_only after auth, engine never runs, no ledger record', async () => {
+    const fx = await setup('live');
+    fx.ctx.config = { ...fx.ctx.config!, readOnly: true };
+    const writes: Array<[string, string, unknown]> = [
+      ['POST', '/v1/ops/payees.add', PAYEE],
+      ['POST', '/v1/transactions', { accountId: acct1, date: '2026-11-26', outflow: 5 }],
+      ['PATCH', '/v1/transactions/1', { memo: 'x' }],
+      ['DELETE', '/v1/transactions/1', undefined],
+      ['POST', '/v1/transfers', TRANSFER()],
+      ['PUT', '/v1/months/2026-11/categories/1/assigned', { amount: 5 }],
+      ['POST', '/v1/months/2026-11/move', { from: 'rta', to: 1, amount: 5 }],
+      ['POST', '/v1/not-a-route', {}],
+    ];
+    for (const [method, path, body] of writes) {
+      const r = await fx.req(method, path, WRITE, undefined, { headers: { 'idempotency-key': KEY }, body: body === undefined ? undefined : JSON.stringify(body) });
+      expect([method, path, r.status, await r.json()]).toEqual([method, path, 403, { error: 'read_only' }]);
+    }
+    expect(specs).toHaveLength(0);
+    expect(fx.ctx.ledger!.byKey(KEY)).toBeUndefined();
+    // auth still comes first, reads stay open
+    expect((await fx.req('POST', '/v1/transactions', 'nope', undefined, { body: '{}' })).status).toBe(401);
+    expect((await fx.req('POST', '/v1/transactions', READ, undefined, { body: '{}' })).status).toBe(403);
+    expect((await fx.req('GET', '/v1/status', READ)).status).toBe(200);
+  });
+
   it('read token ⇒ 403 role', async () => {
     const fx = await setup('live');
     expect((await post(fx, 'payees.add', PAYEE, KEY, READ)).status).toBe(403);

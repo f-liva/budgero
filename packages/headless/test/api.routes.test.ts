@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { createHeadlessDatabase } from '../src/platform/database.js';
 import type { HeadlessState } from '../src/state.js';
 import { matchToken } from '../src/api/server.js';
-import { ADMIN, apiFixture, entry, READ, record, TOKENS, WRITE, type Fixture } from './api-fixture.js';
+import { ADMIN, apiFixture, CONFIG, entry, READ, record, TOKENS, WRITE, type Fixture } from './api-fixture.js';
 
 const STATES: HeadlessState[] = ['not_configured', 'bootstrapping', 'draining', 'live', 'outbox_blocked', 'halted', 'shutting_down'];
 
@@ -28,9 +28,10 @@ beforeEach(() => { out = vi.spyOn(process.stdout, 'write').mockImplementation(()
 afterEach(async () => { await f?.close(); f = undefined; vi.restoreAllMocks(); });
 afterAll(() => { db = undefined; });
 
+// writes on: the table's write rows are write mode (read-only answers 403 read_only, api.writes.test.ts)
 const seeded = (state: HeadlessState, readsOpen = false) =>
   apiFixture({
-    state, db, readsOpen,
+    state, db, readsOpen, over: { config: { ...CONFIG, readOnly: false } },
     seed: async ({ ledger, quarantine, outbox }) => {
       await outbox.save('space', [entry('hdl_x')]);
       await ledger.upsert(record('key-1', [{ opId: 'hdl_x', state: 'nacked' }]));
