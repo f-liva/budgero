@@ -92,6 +92,24 @@ describe('reads', () => {
     }
   });
 
+  it('a split row carries its lines (category, amounts, memo); plain rows have no splits', async () => {
+    const dining = s.categories.getAllCategories(mine).find((c) => c.Name !== 'Groceries' && c.Name !== 'Income' && c.Name !== 'Uncategorized')!;
+    await s.transactions.addTransaction(ZERO_MILLI, asMilli(70000), acct, cat, mine, '2026-10-25', '', '', 'Pizzeria');
+    const parent = (await get('/v1/transactions?payee=Pizzeria')).body.data[0].ID;
+    await s.splits.upsertSplits(parent, [
+      { CategoryID: cat, InflowConverted: ZERO_MILLI, OutflowConverted: asMilli(35000), Memo: '', OrderIndex: 0 },
+      { CategoryID: dining.ID, InflowConverted: ZERO_MILLI, OutflowConverted: asMilli(35000), Memo: 'Marco', OrderIndex: 1 },
+    ]);
+    const [row] = (await get('/v1/transactions?payee=Pizzeria')).body.data;
+    expect(row.Category).toBe('Split');
+    expect(row.splits).toEqual([
+      { categoryId: cat, category: 'Groceries', transferAccountId: null, outflow: 35000, inflow: 0, memo: '', payee: '' },
+      { categoryId: dining.ID, category: dining.Name, transferAccountId: null, outflow: 35000, inflow: 0, memo: 'Marco', payee: '' },
+    ]);
+    expect((await get(`/v1/transactions/${parent}`)).body.data.splits).toHaveLength(2);
+    expect((await get('/v1/transactions?payee=Shop')).body.data[0].splits).toBeUndefined();
+  });
+
   it('/v1/transactions/{id}: found in budget, 404 otherwise', async () => {
     const [first] = (await get('/v1/transactions?limit=1')).body.data;
     expect((await get(`/v1/transactions/${first.ID}`)).body.data.ID).toBe(first.ID);

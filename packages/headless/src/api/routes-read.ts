@@ -66,7 +66,22 @@ function listTransactions(s: Services, budgetId: number, q: URLSearchParams): Re
       (cleared === null || Boolean(t.Cleared || t.Reconciled) === (cleared === 'true')),
   );
   const offset = Number(offsetRaw);
-  return rows.slice(offset, offset + limit);
+  return rows.slice(offset, offset + limit).map((t) => withSplits(s, t));
+}
+
+/** A split row reads as Category "Split": its lines (category, amounts, memo) come along under `splits`. */
+function withSplits<T extends { ID: number; Category?: string | null }>(s: Services, t: T): T | (T & { splits: unknown[] }) {
+  if (t.Category !== 'Split') return t;
+  const splits = s.splits.getSplits(t.ID).map((l) => ({
+    categoryId: l.CategoryID ?? null,
+    category: l.CategoryName ?? null,
+    transferAccountId: l.TransferAccountID ?? null,
+    outflow: l.OutflowConverted,
+    inflow: l.InflowConverted,
+    memo: l.Memo,
+    payee: l.Payee ?? '',
+  }));
+  return { ...t, splits };
 }
 
 export const readRoutes: Route[] = [
@@ -77,7 +92,8 @@ export const readRoutes: Route[] = [
   read(/^\/v1\/transactions$/, (s, b, _p, q) => listTransactions(s, b, q)),
   read(/^\/v1\/transactions\/([^/]+)$/, (s, b, [id]) => {
     if (!ID.test(id!)) return NOT_FOUND;
-    return s.transactions.getAllTransactionsDetailed(b).find((t) => t.ID === Number(id) && !t.IsProjected) ?? NOT_FOUND;
+    const t = s.transactions.getAllTransactionsDetailed(b).find((t) => t.ID === Number(id) && !t.IsProjected);
+    return t ? withSplits(s, t) : NOT_FOUND;
   }),
   read(/^\/v1\/months\/([^/]+)$/, (s, b, [month]) => {
     if (!MONTH.test(month!)) return bad('month');
