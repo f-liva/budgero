@@ -43,10 +43,11 @@ const ALWAYS_REJECTED = new Set([
 const id = (kind: RefKind): Field => ({ id: kind });
 const idOrNull = (kind: RefKind): Field => ({ id: kind, null: true });
 
-// transactions.ts:581-612 addTransactionFromArgs (one row); spec §9 key set. date required: core's
-// assertTransactionDate (core utils/date.ts:75) throws in apply on a missing one, a 76 rebuild for a 422.
+// transactions.ts:581-612 addTransactionFromArgs (one row); spec §9 key set. Required (`!`) where core throws
+// in apply on a missing field, a 76 rebuild for what is a 422 (test/schemas.runtime.test.ts): date
+// (core utils/date.ts:75 assertTransactionDate), accountId (sql.js refuses to bind undefined).
 const TX_LEG: Shape = {
-  accountId: id('account'), categoryId: idOrNull('category'), 'date!': 'date', time: 'str', inflow: 'amount',
+  'accountId!': id('account'), categoryId: idOrNull('category'), 'date!': 'date', time: 'str', inflow: 'amount',
   outflow: 'amount', memo: 'str', payee: 'str', labelId: idOrNull('label'), cleared: 'bool',
 };
 // transactions.ts:620-671 normalizePushSplits + shared.ts:59-62 readReceivedAmount; spec §9 key set.
@@ -64,9 +65,9 @@ const RECURRING_SPLIT: Shape = {
   categoryId: idOrNull('category'), transferAccountId: idOrNull('account'), memo: 'str', payee: 'str',
   inflow: 'amount', outflow: 'amount',
 };
-// core services/recurring/types.ts:8-26 RecurringSchedule
+// core services/recurring/types.ts:8-26 RecurringSchedule; startDate required (core recurring/index.ts:282).
 const SCHEDULE: Shape = {
-  startDate: 'date', intervalUnit: { oneOf: ['day', 'week', 'month', 'year'] }, intervalCount: 'int',
+  'startDate!': 'date', intervalUnit: { oneOf: ['day', 'week', 'month', 'year'] }, intervalCount: 'int',
   endDate: 'date?', occurrenceCount: 'int?',
   metadata: { obj: { anchorDay: 'int', anchorMonth: 'int', weekday: 'int', weekdays: { arr: 'int' } } },
 };
@@ -199,7 +200,7 @@ export const SCHEMAS: Record<string, OpSchema> = {
       'input!': {
         obj: {
           ...RECURRING_PATCH, budgetId: 'budgetId', 'accountId!': id('account'), 'name!': 'str', 'amount!': 'amount',
-          'direction!': { oneOf: ['inflow', 'outflow'] },
+          'direction!': { oneOf: ['inflow', 'outflow'] }, 'schedule!': { obj: SCHEDULE }, // core recurring/index.ts:305
         },
       },
     },
@@ -245,7 +246,8 @@ export const SCHEMAS: Record<string, OpSchema> = {
   'monthlyBudgets.batchUpsertAssignments': {
     shape: {
       'assignments!': {
-        arr: { obj: { 'categoryId!': id('category'), amount: 'int', 'month!': 'month', budgetId: 'budgetId' } },
+        // amount required: core Math.round(undefined) ⇒ NaN ⇒ NOT NULL violation in apply (monthly-budgets/index.ts:557)
+        arr: { obj: { 'categoryId!': id('category'), 'amount!': 'int', 'month!': 'month', budgetId: 'budgetId' } },
         min: 1,
       },
     },
