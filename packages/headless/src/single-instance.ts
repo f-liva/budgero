@@ -47,7 +47,7 @@ function readLock(path: string): LockBody | undefined {
 }
 
 /** One worker per config dir. Hostname is part of the identity: containers sharing a bind have separate pid namespaces. */
-export async function acquireWorkerLock(dir: string, me: LockMe): Promise<{ release(): void; stopHeartbeat(): void }> {
+export async function acquireWorkerLock(dir: string, me: LockMe): Promise<{ release(): Promise<void>; stopHeartbeat(): void }> {
   const path = join(dir, 'worker.lock');
   const blocked = (): LockBody | undefined => {
     const cur = readLock(path);
@@ -83,10 +83,12 @@ export async function acquireWorkerLock(dir: string, me: LockMe): Promise<{ rele
   timer.unref();
   return {
     stopHeartbeat: () => clearInterval(timer),
+    /** Removes the file now and again once a heartbeat in flight has landed; resolves when no write is pending. */
     release() {
       released = true;
       clearInterval(timer);
       removeIfOurs();
+      return chain.settled().then(removeIfOurs);
     },
   };
 }

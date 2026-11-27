@@ -1,5 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+// a heartbeat write slowed around its rename (slow disk under load): set per test, 0 = real speed
+const slow = vi.hoisted(() => ({ beforeMs: 0, afterMs: 0 }));
+vi.mock('node:fs/promises', async (orig) => {
+  const m = await orig<typeof import('node:fs/promises')>();
+  const wait = (ms: number) => (ms ? new Promise((r) => setTimeout(r, ms)) : undefined);
+  return { ...m, rename: async (a: string, b: string) => { await wait(slow.beforeMs); await m.rename(a, b); await wait(slow.afterMs); } };
+});
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -20,7 +27,7 @@ const read = async () => JSON.parse(await readFile(lockFile(), 'utf8'));
 const held: { stopHeartbeat(): void }[] = [];
 const acquire = async (m = me()) => { const l = await acquireWorkerLock(dir, m); held.push(l); return l; };
 
-beforeEach(async () => { clock = NOW; onSleep = undefined; dir = await mkdtemp(join(tmpdir(), 'bh-lock-')); });
+beforeEach(async () => { clock = NOW; onSleep = undefined; slow.beforeMs = 0; slow.afterMs = 0; dir = await mkdtemp(join(tmpdir(), 'bh-lock-')); });
 afterEach(async () => { held.splice(0).forEach((l) => l.stopHeartbeat()); await rm(dir, { recursive: true, force: true }); });
 
 describe('acquireWorkerLock', () => {
@@ -57,14 +64,15 @@ describe('acquireWorkerLock', () => {
     await acquire();
     expect((await read()).hostname).toBe('h1');
   });
-  it('release during an in-flight heartbeat leaves no file behind', async () => {
-    let finish!: () => void;
+  it('release during an in-flight heartbeat: once release() resolves, no lock and no temp file are left', async () => {
+    // The write lands after release() (rename 40 ms in) and settles 60 ms later (the dir fsync): a check at a fixed
+    // instant can fall in between, which is how the old fixed-sleep version of this test flaked under suite load.
     const l = await acquire(me({ heartbeatMs: 5 } as never));
-    void finish;
-    await new Promise((r) => setTimeout(r, 30)); // a few heartbeats have run
-    l.release();
-    await new Promise((r) => setTimeout(r, 30)); // any write in flight at release time has landed
-    expect(existsSync(lockFile())).toBe(false);
+    slow.beforeMs = 40;
+    slow.afterMs = 60;
+    await new Promise((r) => setTimeout(r, 10)); // a heartbeat is in flight
+    await l.release();
+    expect((await readdir(dir)).filter((f) => f.startsWith('worker.lock'))).toEqual([]);
   });
   it('realLockMe().isAlive: true only for a process running headless.mjs', async () => {
     expect(realLockMe().isAlive(process.pid)).toBe(false); // vitest, not the worker
