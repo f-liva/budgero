@@ -207,20 +207,15 @@ export const SCHEMAS: Record<string, OpSchema> = {
   // domains/payees.ts:41-44; spec §9 {budgetId, name}.
   'payees.add': { shape: { budgetId: 'budgetId', 'name!': 'str' } },
   // domains/recurring.ts:120-125; spec §9 {input}; core recurring/types.ts:84-100 (input.id refused).
-  // A transfer template has no split lines, and no line transfers to the template's own account (core
-  // recurring/index.ts:426,439, in apply). recurring.update cannot check the second: the account is in the DB.
+  // Template-level split rules (transfer, own account, sum) are in ownership.ts: recurring.update needs the DB.
   'recurring.create': {
     shape: {
-      'input!': when(
-        (i) => {
-          const lines = Array.isArray(i.splits) ? (i.splits as Array<Record<string, unknown> | null>) : [];
-          return !(given(i.toAccountId) && lines.length > 0) && !lines.some((l) => given(l?.transferAccountId) && l?.transferAccountId === i.accountId);
-        },
-        {
+      'input!': {
+        obj: {
           ...RECURRING_PATCH, budgetId: 'budgetId', 'accountId!': id('account'), 'name!': 'str', 'amount!': 'amount',
           'direction!': { oneOf: ['inflow', 'outflow'] }, 'schedule!': { obj: SCHEDULE }, // core recurring/index.ts:305
         },
-      ),
+      },
     },
   },
   // domains/recurring.ts:153-160; spec §9 {id, patch}.

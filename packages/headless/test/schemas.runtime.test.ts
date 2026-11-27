@@ -10,6 +10,7 @@ import { createHeadlessDatabase, resetLoaderError } from '../src/platform/databa
 import { setHeadlessRuntime } from '../src/platform/global.js';
 import { servicesFor } from '../src/platform/services.js';
 import { SchemaError, validateArgs } from '../src/writes/schemas.js';
+import { assertOwnership } from '../src/writes/ownership.js';
 
 const MONTH = '2026-10'; // setToday(0): 2026-10-16 noon
 const D = '2026-10-16';
@@ -106,12 +107,19 @@ async function onDevice(op: string, args: (id: number) => Args, before?: (d: Dev
   }
 }
 const phaseOf = (p: Promise<unknown>) => p.then(() => 'ok', (e: { phase?: string; message?: string }) => e.phase ?? `other: ${e.message}`);
-function refusal(op: string, args: Args): string | undefined {
+/** What the write path answers before the engine: validateArgs, then assertOwnership on the live DB. */
+async function refusal(op: string, args: (id: number) => Args, before?: (d: Device) => Promise<unknown>): Promise<string | undefined> {
+  const d = await Device.open('refusal', bytes);
+  setHeadlessRuntime(d.runtime as never);
   try {
-    validateArgs(op, args, { budgetId: r.budget });
+    const out = before ? await before(d) : undefined;
+    const id = typeof out === 'number' ? out : ((out as { id?: number; ID?: number } | undefined)?.id ?? (out as { ID?: number } | undefined)?.ID ?? 0);
+    assertOwnership(op, validateArgs(op, args(id), { budgetId: r.budget }), d.services as never, r.budget);
   } catch (e) {
     if (e instanceof SchemaError) return e.field;
     throw e;
+  } finally {
+    d.close();
   }
   return undefined;
 }
@@ -121,7 +129,7 @@ describe('schema-required fields the runtime requires (real registry + core)', (
     const app = { ...args(r), ...Object.fromEntries(appOnly.map((k) => [k, 'tr-probe'])) };
     await expect(phaseOf(onDevice(op, () => app))).resolves.toBe('ok'); // control: the payload is valid with the field
     await expect(phaseOf(onDevice(op, () => drop(app, field)))).resolves.not.toBe('ok');
-    expect(refusal(op, drop(args(r), field))).toBe(field);
+    expect(await refusal(op, () => drop(args(r), field))).toBe(field);
   });
 });
 
@@ -154,8 +162,34 @@ const CROSS: Array<{ name: string; op: string; ok: (r: Refs, id: number) => Args
   { name: 'recurring split line with both category and transfer account', op: 'recurring.create', phase: 'apply', field: 'input.splits.0', ok: (r) => REC(r), bad: (r) => REC(r, { splits: line0(r, { categoryId: r.cat1, transferAccountId: r.acctB, outflow: 600 }) }) },
   { name: 'recurring split line with neither inflow nor outflow', op: 'recurring.create', phase: 'apply', field: 'input.splits.0', ok: (r) => REC(r), bad: (r) => REC(r, { splits: line0(r, { categoryId: r.cat1 }) }) },
   { name: 'recurring split line with both inflow and outflow', op: 'recurring.create', phase: 'apply', field: 'input.splits.0', ok: (r) => REC(r), bad: (r) => REC(r, { splits: line0(r, { categoryId: r.cat1, inflow: 1, outflow: 600 }) }) },
-  { name: 'recurring transfer (toAccountId) with split lines', op: 'recurring.create', phase: 'apply', field: 'input', ok: (r) => REC(r), bad: (r) => REC(r, { toAccountId: r.acctB }) },
-  { name: 'recurring split line transferring to its own account', op: 'recurring.create', phase: 'apply', field: 'input', ok: (r) => REC(r), bad: (r) => REC(r, { splits: line0(r, { transferAccountId: r.acctA, outflow: 600 }) }) },
+  // template-level rules (core recurring/index.ts:389-410 checkKeptSplits, :464-471, :584): ownership.ts, which
+  // has the DB for recurring.update's existing template
+  { name: 'recurring transfer (toAccountId) with split lines', op: 'recurring.create', phase: 'apply', field: 'input.splits', ok: (r) => REC(r), bad: (r) => REC(r, { toAccountId: r.acctB }) },
+  { name: 'recurring split line transferring to its own account', op: 'recurring.create', phase: 'apply', field: 'input.splits', ok: (r) => REC(r), bad: (r) => REC(r, { splits: line0(r, { transferAccountId: r.acctA, outflow: 600 }) }) },
+  { name: 'recurring split lines not summing to the amount', op: 'recurring.create', phase: 'apply', field: 'input.splits', ok: (r) => REC(r), bad: (r) => REC(r, { amount: 900 }) },
+  { name: 'recurring transfer to its own account', op: 'recurring.create', phase: 'apply', field: 'input.toAccountId', ok: (r) => REC(r, { splits: undefined, toAccountId: r.acctB }), bad: (r) => REC(r, { splits: undefined, toAccountId: r.acctA }) },
+  ...([
+    ['patch.splits', 'update: new split line to the template account', (r: Refs) => line0(r, { transferAccountId: r.acctA, outflow: 600 })],
+    ['patch.splits', 'update: new split lines not summing to the amount', (r: Refs) => [{ categoryId: r.cat1, outflow: 600 }]],
+  ] as const).map(([field, name, lines]) => ({
+    name, op: 'recurring.update', phase: 'apply' as const, field,
+    before: (r: Refs) => (d: Device) => d.local('recurring.create', RECURRING_PLAIN(r)),
+    ok: (r: Refs, id: number) => ({ id, patch: { splits: SPLITS(r) } }), bad: (r: Refs, id: number) => ({ id, patch: { splits: lines(r) } }),
+  })),
+  ...([
+    ['patch.amount', 'update: amount the kept split lines no longer sum to', { amount: 900 }],
+    ['patch.toAccountId', 'update: split template turned into a transfer', { toAccountId: 0 }],
+  ] as const).map(([field, name, patch]) => ({
+    name, op: 'recurring.update', phase: 'apply' as const, field,
+    before: (r: Refs) => (d: Device) => d.local('recurring.create', REC(r)),
+    ok: (_r: Refs, id: number) => ({ id, patch: { name: 'Rent 2' } }),
+    bad: (r: Refs, id: number) => ({ id, patch: 'toAccountId' in patch ? { toAccountId: r.acctB } : patch }),
+  })),
+  {
+    name: 'update: transfer to the template account', op: 'recurring.update', phase: 'apply', field: 'patch.toAccountId',
+    before: (r) => (d) => d.local('recurring.create', RECURRING_PLAIN(r)),
+    ok: (r, id) => ({ id, patch: { toAccountId: r.acctB } }), bad: (r, id) => ({ id, patch: { toAccountId: r.acctA } }),
+  },
   {
     name: 'recurring.update split line with neither category nor transfer account', op: 'recurring.update', phase: 'apply', field: 'patch.splits.0',
     before: (r) => (d) => d.local('recurring.create', RECURRING_PLAIN(r)),
@@ -167,6 +201,6 @@ describe('two-field rules the runtime enforces (real registry + core)', () => {
   it.each(CROSS)('$name: runtime throws in $phase, schema refuses $field', async ({ op, ok, bad, before, phase, field }) => {
     await expect(phaseOf(onDevice(op, (id) => ok(r, id), before?.(r)))).resolves.toBe('ok');
     await expect(phaseOf(onDevice(op, (id) => bad(r, id), before?.(r)))).resolves.toBe(phase);
-    expect(refusal(op, bad(r, 1))).toBe(field);
+    expect(await refusal(op, (id) => bad(r, id), before?.(r))).toBe(field);
   });
 });
