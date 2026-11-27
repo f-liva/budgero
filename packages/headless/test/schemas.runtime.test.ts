@@ -204,3 +204,80 @@ describe('two-field rules the runtime enforces (real registry + core)', () => {
     expect(await refusal(op, (id) => bad(r, id), before?.(r))).toBe(field);
   });
 });
+
+// Silent defaults (decided with Federico 27/11/2026): the op succeeds but an omitted field changes data the caller
+// did not mention. Each row proves the effect on the real runtime, then that the write path refuses the omission.
+const idOf = (out: unknown) =>
+  typeof out === 'number' ? out : ((out as { id?: number; ID?: number } | undefined)?.id ?? (out as { ID?: number } | undefined)?.ID ?? 0);
+async function effectOf(before: ((d: Device) => Promise<unknown>) | undefined, op: (id: number) => [string, Args], observe: (d: Device, id: number, out: unknown) => unknown): Promise<unknown> {
+  const d = await Device.open('effect', bytes);
+  setHeadlessRuntime(d.runtime as never);
+  try {
+    const id = idOf(before ? await before(d) : undefined);
+    const [name, args] = op(id);
+    const out = await d.local(name, args);
+    return observe(d, id, out);
+  } finally {
+    d.close();
+  }
+}
+const SPLIT_TX = (r: Refs) => ({ ...TX(r), categoryId: undefined, splits: SPLITS(r) });
+const RULE = (r: Refs, action: Args) => ({
+  input: { budgetId: r.budget, name: 'r', mode: 'one_time', conditions: [{ field: 'memo', operator: 'contains', value: 'x' }], actions: [action] },
+});
+const WEEKLY = (r: Refs) => REC(r, { splits: undefined, categoryId: r.cat1, schedule: { startDate: '2026-10-20', intervalUnit: 'week', intervalCount: 2, endDate: '2027-06-30' } });
+
+const SILENT: Array<{
+  name: string; field: string; before?: (r: Refs) => (d: Device) => Promise<unknown>;
+  op: (r: Refs, id: number) => [string, Args]; observe: (d: Device, id: number, out: unknown) => unknown; effect: unknown;
+}> = [
+  {
+    name: 'saveSplits without splits deletes every split line', field: 'splits',
+    before: (r) => (d) => d.local('transactions.add', SPLIT_TX(r)),
+    op: (_r, id) => ['transactions.saveSplits', { transactionId: id }],
+    observe: (d, id) => d.services.splits.getSplitsWithMirrors(id).length, effect: 0,
+  },
+  {
+    name: 'saveSplits amount without inflow/outflow sets the total to 0', field: 'amount',
+    before: (r) => (d) => d.local('transactions.add', SPLIT_TX(r)),
+    op: (_r, id) => ['transactions.saveSplits', { transactionId: id, amount: { currency: 'native' }, splits: [] }],
+    observe: (d, id) => Number((d.services.transactions.getTransactionByID(id) as unknown as { OutflowConverted: number }).OutflowConverted), effect: 0,
+  },
+  {
+    name: 'upsertAssignment without amount overwrites the assignment with 0', field: 'amount',
+    before: (r) => (d) => d.local('monthlyBudgets.upsertAssignment', { categoryId: r.cat1, amount: 5_000, month: MONTH, budgetId: r.budget }),
+    op: (r) => ['monthlyBudgets.upsertAssignment', { categoryId: r.cat1, month: MONTH, budgetId: r.budget }],
+    observe: (d) => Number(d.services.monthlyBudgets.getMonthlyBudget(MONTH, r.budget).find((x) => x.CategoryID === r.cat1)!.Assigned), effect: 0,
+  },
+  {
+    name: 'accounts.create without onBudget makes a checking account off-budget', field: 'onBudget',
+    op: (r) => ['accounts.create', { name: 'Card', budgetId: r.budget, type: 'checking', currency: 'EUR' }],
+    observe: (d, _id, out) => Boolean(d.services.accounts.getAccount(idOf(out)).OnBudget), effect: false,
+  },
+  {
+    name: 'recurring.update with a partial schedule resets the series to monthly ×1, no end date', field: 'patch.schedule.intervalUnit',
+    before: (r) => (d) => d.local('recurring.create', WEEKLY(r)),
+    op: (_r, id) => ['recurring.update', { id, patch: { schedule: { startDate: '2026-10-27' } } }],
+    observe: (d, id) => {
+      const { intervalUnit, intervalCount, endDate } = d.services.recurring.getRecurringTransaction(id, { includeInactive: true }).schedule;
+      return { intervalUnit, intervalCount, endDate: endDate ?? null };
+    },
+    effect: { intervalUnit: 'month', intervalCount: 1, endDate: null },
+  },
+  ...([
+    ['category.set without categoryId', { type: 'category.set', payload: {} }, 'input.actions.0.payload.categoryId'],
+    ['label.set without labelId', { type: 'label.set', payload: {} }, 'input.actions.0.payload.labelId'],
+    ['an action without payload', { type: 'memo.set' }, 'input.actions.0.payload'],
+  ] as const).map(([what, action, field]) => ({
+    name: `rules.create accepts ${what} (it fails or clears on every run)`, field,
+    op: (r: Refs): [string, Args] => ['rules.create', RULE(r, action)],
+    observe: (d: Device, _id: number, out: unknown) => Object.keys(d.services.rules.getRule(idOf(out)).actions[0]!.payload ?? {}).length, effect: 0,
+  })),
+];
+
+describe('silent defaults the write path refuses (real registry + core)', () => {
+  it.each(SILENT)('$name ⇒ refused at $field', async ({ before, op, observe, effect, field }) => {
+    expect(await effectOf(before?.(r), (id) => op(r, id), observe)).toEqual(effect);
+    expect(await refusal(op(r, 0)[0], (id) => op(r, id)[1], before?.(r))).toBe(field);
+  });
+});

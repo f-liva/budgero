@@ -83,11 +83,17 @@ const SCHEDULE: Shape = {
   endDate: 'date?', occurrenceCount: 'int?',
   metadata: { obj: { anchorDay: 'int', anchorMonth: 'int', weekday: 'int', weekdays: { arr: 'int' } } },
 };
-// core services/recurring/types.ts:102-115 UpdateRecurringTransactionInput
+// A patch's schedule replaces the whole series (core recurring/index.ts:772-777): an omitted key falls back to
+// monthly ×1 / no end / derived anchors and scheduled occurrences are dropped, so on update every key is sent.
+const SCHEDULE_FULL: Shape = {
+  'startDate!': 'date', 'intervalUnit!': SCHEDULE.intervalUnit!, 'intervalCount!': 'int', 'endDate!': 'date?',
+  'occurrenceCount!': 'int?', 'metadata!': SCHEDULE.metadata!,
+};
+// core services/recurring/types.ts:102-115 UpdateRecurringTransactionInput (create overrides schedule)
 const RECURRING_PATCH: Shape = {
   accountId: id('account'), toAccountId: idOrNull('account'), categoryId: idOrNull('category'),
   splits: { arr: when(recurringLine, RECURRING_SPLIT), null: true }, name: 'str', memo: 'str', amount: 'amount',
-  direction: { oneOf: ['inflow', 'outflow'] }, schedule: { obj: SCHEDULE }, notifyDaysBefore: 'int', active: 'bool',
+  direction: { oneOf: ['inflow', 'outflow'] }, schedule: { obj: SCHEDULE_FULL }, notifyDaysBefore: 'int', active: 'bool',
 };
 
 // core services/rules/index.ts:40-49 RuleCondition; an `account` condition's value is an account id.
@@ -101,22 +107,24 @@ const CONDITION: Field = {
   }),
 };
 // core services/rules/index.ts:51-142 RuleAction payloads; ids applied with no budget check (index.ts:1657-1700).
+// Keys required: core stores a rule without them, then each run fails (index.ts:1615-1724) or, for label.set,
+// clears the label (:1735); a one_time rule is consumed anyway. labelId: null clears on purpose.
 const ACTION_PAYLOAD: Record<string, Shape> = {
-  'memo.remove_regex': { pattern: 'str', flags: 'str' },
-  'memo.set': { memo: 'str' },
-  'category.set': { categoryId: id('category') },
-  'payee.set': { payee: 'str' },
-  'amount.set': { amount: 'int' },
-  'amount.adjust_value': { delta: 'int' },
-  'amount.adjust_percent': { percent: 'num' },
-  'account.set': { accountId: id('account') },
-  'label.set': { labelId: idOrNull('label') },
+  'memo.remove_regex': { 'pattern!': 'str', flags: 'str' },
+  'memo.set': { 'memo!': 'str' },
+  'category.set': { 'categoryId!': id('category') },
+  'payee.set': { 'payee!': 'str' },
+  'amount.set': { 'amount!': 'int' },
+  'amount.adjust_value': { 'delta!': 'int' },
+  'amount.adjust_percent': { 'percent!': 'num' },
+  'account.set': { 'accountId!': id('account') },
+  'label.set': { 'labelId!': idOrNull('label') },
 };
 const ACTION: Field = {
   by: (a) => ({
     obj: {
       'type!': { oneOf: Object.keys(ACTION_PAYLOAD) },
-      payload: { obj: ACTION_PAYLOAD[String((a as { type?: unknown } | null)?.type)] ?? {} },
+      'payload!': { obj: ACTION_PAYLOAD[String((a as { type?: unknown } | null)?.type)] ?? {} },
     },
   }),
 };
@@ -165,17 +173,19 @@ export const SCHEMAS: Record<string, OpSchema> = {
   'transactions.delete': { shape: { 'id!': id('tx') } },
   // domains/transactions.ts:1590-1597; spec §9: exactly one id.
   'transactions.setCleared': { shape: { 'ids!': { arr: id('tx'), min: 1, max: 1 }, 'cleared!': 'bool' } },
-  // domains/transactions.ts:1327-1342; spec §9 verbatim (exactAmount rejected).
+  // domains/transactions.ts:1327-1342; spec §9 verbatim (exactAmount rejected). splits required: an omitted one
+  // deletes every line (registry shared.ts:128 `|| []`), `[]` removes them on purpose; an amount without
+  // inflow/outflow sets the total to 0 (transactions.ts:1335-1336).
   'transactions.saveSplits': {
     shape: {
       'transactionId!': id('tx'),
-      amount: { obj: { inflow: 'amount', outflow: 'amount', currency: { oneOf: ['native', 'converted'] } } },
-      splits: { arr: when(oneOrBoth('category_id', 'transfer_account_id'), SAVE_SPLIT) },
+      amount: when((a) => given(a.inflow) || given(a.outflow), { inflow: 'amount', outflow: 'amount', currency: { oneOf: ['native', 'converted'] } }),
+      'splits!': { arr: when(oneOrBoth('category_id', 'transfer_account_id'), SAVE_SPLIT) },
     },
   },
-  // domains/monthly-budgets.ts:34-42 (amount may be negative: an un-assignment)
+  // domains/monthly-budgets.ts:34-42 (amount may be negative: an un-assignment; omitted it writes 0, :38)
   'monthlyBudgets.upsertAssignment': {
-    shape: { 'categoryId!': id('category'), amount: 'int', 'month!': 'month', budgetId: 'budgetId' },
+    shape: { 'categoryId!': id('category'), 'amount!': 'int', 'month!': 'month', budgetId: 'budgetId' },
   },
   // domains/categories.ts:219-229 (parentId = group)
   'categories.create': {
@@ -193,7 +203,8 @@ export const SCHEMAS: Record<string, OpSchema> = {
   // and amounts core reads unchecked (see accounts.update below).
   'accounts.create': {
     shape: {
-      'name!': 'str', budgetId: 'budgetId', 'type!': 'str', 'currency!': 'str', balance: 'int', onBudget: 'bool',
+      // onBudget required: the registry sends !!undefined = false (accounts.ts:51), skipping core's per-type default
+      'name!': 'str', budgetId: 'budgetId', 'type!': 'str', 'currency!': 'str', balance: 'int', 'onBudget!': 'bool',
       initialBalanceDate: 'date',
     },
   },
