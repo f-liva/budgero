@@ -63,11 +63,27 @@ function assertRecurringTemplate(op: string, args: Record<string, unknown>, s: S
   }
 }
 
+/** One direction per leg, opposite directions, equal amounts within one currency (decided 27/11/2026). Core accepts
+ * any two legs (transactions.ts:825-887): a 0, missing or unequal destination loses money from the budget. */
+function assertTransferLegs(args: Record<string, unknown>, s: Services): void {
+  const src = args.source as Line & { accountId: number };
+  const dst = args.destination as Line & { accountId: number };
+  const out = (l: Line) => (l.outflow ?? 0) > 0;
+  const into = (l: Line) => (l.inflow ?? 0) > 0;
+  if (out(src) === into(src)) throw new SchemaError('source', 'source needs exactly one of inflow/outflow');
+  if (out(dst) === into(dst) || out(src) !== into(dst)) throw new SchemaError('destination', 'destination must move the money the other way');
+  const amount = (l: Line) => (out(l) ? l.outflow! : l.inflow!);
+  if (s.accounts.getAccount(src.accountId).Currency === s.accounts.getAccount(dst.accountId).Currency && amount(src) !== amount(dst)) {
+    throw new SchemaError('destination', 'same-currency legs must carry the same amount');
+  }
+}
+
 export function assertOwnership(op: string, args: Record<string, unknown>, services: Services, budgetId: number): void {
   walkShape(shapeOf(op, args), args, '', budgetId, (path, kind, id) => {
     if (budgetOf(services, kind, id, budgetId) !== budgetId) throw new SchemaError(path, `${path} is not in budget ${budgetId}`);
   });
   assertRecurringTemplate(op, args, services);
+  if (op === 'transactions.addTransfer') assertTransferLegs(args, services);
   if (op === 'transactions.deleteByRef') {
     // The row a push reference resolves to (domains/transactions.ts:1247); a miss is a no-op delete.
     const tx = services.importHistory.duplicates.findOperation(`push:${String(args.messageId)}`);

@@ -3,7 +3,7 @@
 // headless happens in apply, a 76 rebuild — so the schema must refuse it first with a 422.
 // Origin: NAS 27/11/2026 11:43:53Z, transactions.add without date ⇒ ValidationError in apply ⇒ exit 76.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { Device, installFxStub, resetClock, setToday } from '@shared/mutations/fuzz/harness';
+import { Device, installFxStub, resetClock, rows, setToday } from '@shared/mutations/fuzz/harness';
 import { prepareMutationArgs } from '@shared/mutations/op-code-registry';
 import { installLocalStorageShim } from '../src/platform/storage.js';
 import { createHeadlessDatabase, resetLoaderError } from '../src/platform/database.js';
@@ -15,7 +15,7 @@ import { assertOwnership } from '../src/writes/ownership.js';
 const MONTH = '2026-10'; // setToday(0): 2026-10-16 noon
 const D = '2026-10-16';
 type Args = Record<string, unknown>;
-type Refs = { budget: number; acctA: number; acctB: number; cat1: number; cat2: number };
+type Refs = { budget: number; acctA: number; acctB: number; acctUsd: number; cat1: number; cat2: number };
 let bytes: Uint8Array;
 let r: Refs;
 
@@ -72,9 +72,10 @@ beforeAll(async () => {
   const budget = await s.budgets.createBudget({ name: 'B', space_id: 'space-fuzz', display_currency: 'EUR', badge_icon: 'x', number_format: 'en-US', create_default_categories: true } as never);
   const acctA = (await s.accounts.createAccount('Checking', budget, 'checking', 'EUR', 1_000_000 as never)).ID;
   const acctB = (await s.accounts.createAccount('Savings', budget, 'savings', 'EUR', 0 as never)).ID;
+  const acctUsd = (await s.accounts.createAccount('Dollars', budget, 'savings', 'USD', 0 as never)).ID;
   const [cat1, cat2] = s.monthlyBudgets.getMonthlyBudget(MONTH, budget).map((x) => x.CategoryID).sort((a, b) => a - b);
   bytes = await (db as unknown as { backup(): Promise<Uint8Array> }).backup();
-  r = { budget, acctA, acctB, cat1: cat1!, cat2: cat2! };
+  r = { budget, acctA, acctB, acctUsd, cat1: cat1!, cat2: cat2! };
 }, 60_000);
 
 afterAll(() => {
@@ -279,5 +280,38 @@ describe('silent defaults the write path refuses (real registry + core)', () => 
   it.each(SILENT)('$name ⇒ refused at $field', async ({ before, op, observe, effect, field }) => {
     expect(await effectOf(before?.(r), (id) => op(r, id), observe)).toEqual(effect);
     expect(await refusal(op(r, 0)[0], (id) => op(r, id)[1], before?.(r))).toBe(field);
+  });
+});
+
+// addTransfer legs (decided with Federico 27/11/2026): core accepts any two legs, so a 0, missing or unequal
+// same-currency destination makes money leave one account and land nowhere. ownership.ts checks the legs against
+// the accounts' currencies: one direction each, opposite directions, equal amounts within one currency.
+const TR = 'tr-probe';
+const leg = (accountId: number, o: Args) => ({ accountId, date: D, ...o });
+const transferNet = (d: Device) =>
+  Number(rows<{ n: number }>(d, 'SELECT SUM(InflowConverted - OutflowConverted) AS n FROM transactions WHERE TransferID = ?', TR)[0]!.n);
+async function transferOutcome(source: Args, destination: Args): Promise<{ net: number; refused: string | undefined }> {
+  const net = Number(await effectOf(undefined, () => ['transactions.addTransfer', { budgetId: r.budget, transferId: TR, source, destination }], transferNet));
+  return { net, refused: await refusal('transactions.addTransfer', () => ({ source, destination })) };
+}
+
+describe('addTransfer legs (real registry + core)', () => {
+  it.each([
+    ['500 / 0', { outflow: 500_000 }, { inflow: 0 }, -500_000, 'destination'],
+    ['500 / destination without amount', { outflow: 500_000 }, {}, -500_000, 'destination'],
+    ['500 / 300 same currency', { outflow: 500_000 }, { inflow: 300_000 }, -200_000, 'destination'],
+    ['0 / 0', {}, {}, 0, 'source'],
+    ['both legs outflow', { outflow: 500_000 }, { outflow: 500_000 }, -1_000_000, 'destination'],
+  ] as const)('%s: money lost, refused', async (_n, src, dst, net, field) => {
+    expect(await transferOutcome(leg(r.acctA, src), leg(r.acctB, dst))).toEqual({ net, refused: field });
+  });
+
+  it.each([
+    ['500 / 500 same currency', () => leg(r.acctA, { outflow: 500_000 }), () => leg(r.acctB, { inflow: 500_000 })],
+    ['inverted (source receives, destination pays)', () => leg(r.acctA, { inflow: 500_000 }), () => leg(r.acctB, { outflow: 500_000 })],
+    ['EUR -> USD 500 / 540', () => leg(r.acctA, { outflow: 500_000 }), () => leg(r.acctUsd, { inflow: 540_000 })],
+    ['explicit zero on the other side', () => leg(r.acctA, { outflow: 500_000, inflow: 0 }), () => leg(r.acctB, { outflow: 0, inflow: 500_000 })],
+  ])('%s: accepted', async (_n, src, dst) => {
+    expect(await refusal('transactions.addTransfer', () => ({ source: src(), destination: dst() }))).toBeUndefined();
   });
 });
