@@ -4,6 +4,7 @@
 // Origin: NAS 27/11/2026 11:43:53Z, transactions.add without date ⇒ ValidationError in apply ⇒ exit 76.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Device, installFxStub, resetClock, setToday } from '@shared/mutations/fuzz/harness';
+import { prepareMutationArgs } from '@shared/mutations/op-code-registry';
 import { installLocalStorageShim } from '../src/platform/storage.js';
 import { createHeadlessDatabase, resetLoaderError } from '../src/platform/database.js';
 import { setHeadlessRuntime } from '../src/platform/global.js';
@@ -13,7 +14,7 @@ import { SchemaError, validateArgs } from '../src/writes/schemas.js';
 const MONTH = '2026-10'; // setToday(0): 2026-10-16 noon
 const D = '2026-10-16';
 type Args = Record<string, unknown>;
-type Refs = { budget: number; acctA: number; acctB: number; cat1: number };
+type Refs = { budget: number; acctA: number; acctB: number; cat1: number; cat2: number };
 let bytes: Uint8Array;
 let r: Refs;
 
@@ -58,53 +59,114 @@ const CASES: Array<{ op: string; args: (r: Refs) => Args; field: string; appOnly
   })),
 ];
 
-describe('schema-required fields the runtime requires (real registry + core)', () => {
-  beforeAll(async () => {
-    vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as never);
-    for (const m of ['log', 'warn', 'info', 'debug', 'error'] as const) vi.spyOn(console, m).mockImplementation(() => {});
-    installLocalStorageShim();
-    resetLoaderError();
-    installFxStub();
-    setToday(0);
-    const db = await createHeadlessDatabase();
-    const s = servicesFor(db);
-    const budget = await s.budgets.createBudget({ name: 'B', space_id: 'space-fuzz', display_currency: 'EUR', badge_icon: 'x', number_format: 'en-US', create_default_categories: true } as never);
-    const acctA = (await s.accounts.createAccount('Checking', budget, 'checking', 'EUR', 1_000_000 as never)).ID;
-    const acctB = (await s.accounts.createAccount('Savings', budget, 'savings', 'EUR', 0 as never)).ID;
-    const cat1 = s.monthlyBudgets.getMonthlyBudget(MONTH, budget).map((x) => x.CategoryID).sort((a, b) => a - b)[0]!;
-    bytes = await (db as unknown as { backup(): Promise<Uint8Array> }).backup();
-    r = { budget, acctA, acctB, cat1 };
-  }, 60_000);
+beforeAll(async () => {
+  vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as never);
+  for (const m of ['log', 'warn', 'info', 'debug', 'error'] as const) vi.spyOn(console, m).mockImplementation(() => {});
+  installLocalStorageShim();
+  resetLoaderError();
+  installFxStub();
+  setToday(0);
+  const db = await createHeadlessDatabase();
+  const s = servicesFor(db);
+  const budget = await s.budgets.createBudget({ name: 'B', space_id: 'space-fuzz', display_currency: 'EUR', badge_icon: 'x', number_format: 'en-US', create_default_categories: true } as never);
+  const acctA = (await s.accounts.createAccount('Checking', budget, 'checking', 'EUR', 1_000_000 as never)).ID;
+  const acctB = (await s.accounts.createAccount('Savings', budget, 'savings', 'EUR', 0 as never)).ID;
+  const [cat1, cat2] = s.monthlyBudgets.getMonthlyBudget(MONTH, budget).map((x) => x.CategoryID).sort((a, b) => a - b);
+  bytes = await (db as unknown as { backup(): Promise<Uint8Array> }).backup();
+  r = { budget, acctA, acctB, cat1: cat1!, cat2: cat2! };
+}, 60_000);
 
-  afterAll(() => {
-    resetClock();
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
-  });
+afterAll(() => {
+  resetClock();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
-  async function onDevice(op: string, args: Args): Promise<unknown> {
-    const d = await Device.open('probe', bytes);
-    setHeadlessRuntime(d.runtime as never);
+/** Runs `op` on a fresh Device from the template; `before` creates what the op refers to (its id is passed on). */
+async function onDevice(op: string, args: (id: number) => Args, before?: (d: Device) => Promise<unknown>): Promise<unknown> {
+  const d = await Device.open('probe', bytes);
+  setHeadlessRuntime(d.runtime as never);
+  try {
+    const out = before ? await before(d) : undefined;
+    const id = typeof out === 'number' ? out : ((out as { id?: number; ID?: number } | undefined)?.id ?? (out as { ID?: number } | undefined)?.ID ?? 0);
+    const a = args(id);
+    // a throw out of prepareMutationArgs is the engine's 'prepare' phase (failed op, no rebuild); after it, 'apply' (76)
     try {
-      return await d.local(op, args);
-    } finally {
-      d.close();
+      await d.run(() => prepareMutationArgs(op, a));
+    } catch (e) {
+      throw Object.assign(new Error(`prepare: ${(e as Error).message}`), { phase: 'prepare' });
     }
+    try {
+      return await d.local(op, a);
+    } catch (e) {
+      throw Object.assign(new Error(`apply: ${(e as Error).message}`), { phase: 'apply' });
+    }
+  } finally {
+    d.close();
   }
+}
+const phaseOf = (p: Promise<unknown>) => p.then(() => 'ok', (e: { phase?: string; message?: string }) => e.phase ?? `other: ${e.message}`);
+function refusal(op: string, args: Args): string | undefined {
+  try {
+    validateArgs(op, args, { budgetId: r.budget });
+  } catch (e) {
+    if (e instanceof SchemaError) return e.field;
+    throw e;
+  }
+  return undefined;
+}
 
+describe('schema-required fields the runtime requires (real registry + core)', () => {
   it.each(CASES)('$op without $field: runtime throws, schema refuses', async ({ op, args, field, appOnly = [] }) => {
     const app = { ...args(r), ...Object.fromEntries(appOnly.map((k) => [k, 'tr-probe'])) };
-    await expect(onDevice(op, app)).resolves.not.toThrow(); // control: the payload is valid with the field
-    await expect(onDevice(op, drop(app, field))).rejects.toThrow();
-    const full = args(r);
-    const without = drop(full, field);
-    let refused: unknown;
-    try {
-      validateArgs(op, without, { budgetId: r.budget });
-    } catch (e) {
-      refused = e;
-    }
-    expect(refused).toBeInstanceOf(SchemaError);
-    expect((refused as SchemaError).field).toBe(field);
+    await expect(phaseOf(onDevice(op, () => app))).resolves.toBe('ok'); // control: the payload is valid with the field
+    await expect(phaseOf(onDevice(op, () => drop(app, field)))).resolves.not.toBe('ok');
+    expect(refusal(op, drop(args(r), field))).toBe(field);
+  });
+});
+
+// Two-field rules on split lines and on recurring templates (core recurring/index.ts:420-460,
+// split-service.ts:476-482, registry transactions.ts:620-660). Each row: the valid payload runs, the broken one
+// throws in the phase measured on the real runtime, and the schema refuses it naming `field`.
+const SPLITS = (r: Refs) => [{ categoryId: r.cat1, outflow: 600 }, { categoryId: r.cat2, outflow: 400 }];
+const REC = (r: Refs, over: Args = {}) => ({
+  input: {
+    budgetId: r.budget, accountId: r.acctA, name: 'Rent', amount: 1_000, direction: 'outflow',
+    schedule: { startDate: '2026-10-20', intervalUnit: 'month', intervalCount: 1 }, splits: SPLITS(r), ...over,
+  },
+});
+const line0 = (r: Refs, l: Args) => [l, SPLITS(r)[1]];
+const TX = (r: Refs) => ({ budgetId: r.budget, accountId: r.acctA, categoryId: r.cat1, date: D, outflow: 1_000 });
+const RECURRING_PLAIN = (r: Refs) => REC(r, { splits: undefined, categoryId: r.cat1 });
+
+const CROSS: Array<{ name: string; op: string; ok: (r: Refs, id: number) => Args; bad: (r: Refs, id: number) => Args; before?: (r: Refs) => (d: Device) => Promise<unknown>; phase: 'apply' | 'prepare'; field: string }> = [
+  {
+    name: 'add split line with neither categoryId nor transferAccountId', op: 'transactions.add', phase: 'prepare', field: 'splits.0',
+    ok: (r) => ({ ...TX(r), categoryId: undefined, splits: SPLITS(r) }), bad: (r) => ({ ...TX(r), categoryId: undefined, splits: line0(r, { outflow: 600 }) }),
+  },
+  {
+    name: 'saveSplits line with neither category_id nor transfer_account_id', op: 'transactions.saveSplits', phase: 'apply', field: 'splits.0',
+    before: (r) => (d) => d.local('transactions.add', TX(r)),
+    ok: (r, id) => ({ transactionId: id, splits: [{ category_id: r.cat1, outflow: 600 }, { category_id: r.cat2, outflow: 400 }] }),
+    bad: (r, id) => ({ transactionId: id, splits: [{ outflow: 600 }, { category_id: r.cat2, outflow: 400 }] }),
+  },
+  { name: 'recurring split line with neither category nor transfer account', op: 'recurring.create', phase: 'apply', field: 'input.splits.0', ok: (r) => REC(r), bad: (r) => REC(r, { splits: line0(r, { outflow: 600 }) }) },
+  { name: 'recurring split line with both category and transfer account', op: 'recurring.create', phase: 'apply', field: 'input.splits.0', ok: (r) => REC(r), bad: (r) => REC(r, { splits: line0(r, { categoryId: r.cat1, transferAccountId: r.acctB, outflow: 600 }) }) },
+  { name: 'recurring split line with neither inflow nor outflow', op: 'recurring.create', phase: 'apply', field: 'input.splits.0', ok: (r) => REC(r), bad: (r) => REC(r, { splits: line0(r, { categoryId: r.cat1 }) }) },
+  { name: 'recurring split line with both inflow and outflow', op: 'recurring.create', phase: 'apply', field: 'input.splits.0', ok: (r) => REC(r), bad: (r) => REC(r, { splits: line0(r, { categoryId: r.cat1, inflow: 1, outflow: 600 }) }) },
+  { name: 'recurring transfer (toAccountId) with split lines', op: 'recurring.create', phase: 'apply', field: 'input', ok: (r) => REC(r), bad: (r) => REC(r, { toAccountId: r.acctB }) },
+  { name: 'recurring split line transferring to its own account', op: 'recurring.create', phase: 'apply', field: 'input', ok: (r) => REC(r), bad: (r) => REC(r, { splits: line0(r, { transferAccountId: r.acctA, outflow: 600 }) }) },
+  {
+    name: 'recurring.update split line with neither category nor transfer account', op: 'recurring.update', phase: 'apply', field: 'patch.splits.0',
+    before: (r) => (d) => d.local('recurring.create', RECURRING_PLAIN(r)),
+    ok: (r, id) => ({ id, patch: { splits: SPLITS(r) } }), bad: (r, id) => ({ id, patch: { splits: line0(r, { outflow: 600 }) } }),
+  },
+];
+
+describe('two-field rules the runtime enforces (real registry + core)', () => {
+  it.each(CROSS)('$name: runtime throws in $phase, schema refuses $field', async ({ op, ok, bad, before, phase, field }) => {
+    await expect(phaseOf(onDevice(op, (id) => ok(r, id), before?.(r)))).resolves.toBe('ok');
+    await expect(phaseOf(onDevice(op, (id) => bad(r, id), before?.(r)))).resolves.toBe(phase);
+    expect(refusal(op, bad(r, 1))).toBe(field);
   });
 });

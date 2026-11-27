@@ -42,6 +42,18 @@ const ALWAYS_REJECTED = new Set([
 
 const id = (kind: RefKind): Field => ({ id: kind });
 const idOrNull = (kind: RefKind): Field => ({ id: kind, null: true });
+/** Refuses an object failing `ok` (a rule across two of its fields) at its own path, else validates `shape`. */
+const when = (ok: (o: Record<string, unknown>) => boolean, shape: Shape): Field => ({
+  by: (v) => (isObj(v) && !ok(v) ? { oneOf: [] } : { obj: shape }),
+});
+const given = (v: unknown) => v !== undefined && v !== null;
+const positive = (v: unknown) => Number(v ?? 0) > 0;
+// A split line names a category or a transfer account (both only on add/saveSplits: a transfer to an off-budget
+// account spent in a category); recurring lines name exactly one, with exactly one of inflow/outflow.
+// Core throws on these in apply, a 76 (test/schemas.runtime.test.ts).
+const oneOrBoth = (a: string, b: string) => (o: Record<string, unknown>) => given(o[a]) || given(o[b]);
+const recurringLine = (o: Record<string, unknown>) =>
+  given(o.categoryId) !== given(o.transferAccountId) && positive(o.inflow) !== positive(o.outflow);
 
 // transactions.ts:581-612 addTransactionFromArgs (one row); spec §9 key set. Required (`!`) where core throws
 // in apply on a missing field, a 76 rebuild for what is a 422 (test/schemas.runtime.test.ts): date
@@ -74,7 +86,7 @@ const SCHEDULE: Shape = {
 // core services/recurring/types.ts:102-115 UpdateRecurringTransactionInput
 const RECURRING_PATCH: Shape = {
   accountId: id('account'), toAccountId: idOrNull('account'), categoryId: idOrNull('category'),
-  splits: { arr: { obj: RECURRING_SPLIT }, null: true }, name: 'str', memo: 'str', amount: 'amount',
+  splits: { arr: when(recurringLine, RECURRING_SPLIT), null: true }, name: 'str', memo: 'str', amount: 'amount',
   direction: { oneOf: ['inflow', 'outflow'] }, schedule: { obj: SCHEDULE }, notifyDaysBefore: 'int', active: 'bool',
 };
 
@@ -131,7 +143,7 @@ export const SCHEMAS: Record<string, OpSchema> = {
   // domains/transactions.ts:711-780 (+ addTransactionFromArgs :581); spec §9 verbatim. transferId only empty.
   'transactions.add': {
     shape: {
-      ...TX_LEG, budgetId: 'budgetId', splits: { arr: { obj: ADD_SPLIT }, min: 1 },
+      ...TX_LEG, budgetId: 'budgetId', splits: { arr: when(oneOrBoth('categoryId', 'transferAccountId'), ADD_SPLIT), min: 1 },
       transferId: { oneOf: ['', null] },
     },
   },
@@ -158,7 +170,7 @@ export const SCHEMAS: Record<string, OpSchema> = {
     shape: {
       'transactionId!': id('tx'),
       amount: { obj: { inflow: 'amount', outflow: 'amount', currency: { oneOf: ['native', 'converted'] } } },
-      splits: { arr: { obj: SAVE_SPLIT } },
+      splits: { arr: when(oneOrBoth('category_id', 'transfer_account_id'), SAVE_SPLIT) },
     },
   },
   // domains/monthly-budgets.ts:34-42 (amount may be negative: an un-assignment)
@@ -195,14 +207,20 @@ export const SCHEMAS: Record<string, OpSchema> = {
   // domains/payees.ts:41-44; spec §9 {budgetId, name}.
   'payees.add': { shape: { budgetId: 'budgetId', 'name!': 'str' } },
   // domains/recurring.ts:120-125; spec §9 {input}; core recurring/types.ts:84-100 (input.id refused).
+  // A transfer template has no split lines, and no line transfers to the template's own account (core
+  // recurring/index.ts:426,439, in apply). recurring.update cannot check the second: the account is in the DB.
   'recurring.create': {
     shape: {
-      'input!': {
-        obj: {
+      'input!': when(
+        (i) => {
+          const lines = Array.isArray(i.splits) ? (i.splits as Array<Record<string, unknown> | null>) : [];
+          return !(given(i.toAccountId) && lines.length > 0) && !lines.some((l) => given(l?.transferAccountId) && l?.transferAccountId === i.accountId);
+        },
+        {
           ...RECURRING_PATCH, budgetId: 'budgetId', 'accountId!': id('account'), 'name!': 'str', 'amount!': 'amount',
           'direction!': { oneOf: ['inflow', 'outflow'] }, 'schedule!': { obj: SCHEDULE }, // core recurring/index.ts:305
         },
-      },
+      ),
     },
   },
   // domains/recurring.ts:153-160; spec §9 {id, patch}.
