@@ -8,7 +8,7 @@ import { main, type MainDeps, type MainHandle } from '../src/main.js';
 import { readExitInfo } from '../src/exit-info.js';
 import { installLocalStorageShim } from '../src/platform/storage.js';
 import { resetLoaderError } from '../src/platform/database.js';
-import { AuthFailure, ServerFailure, TransportFailure } from '../src/platform/http.js';
+import { AuthFailure, BadResponse, ServerFailure, TransportFailure } from '../src/platform/http.js';
 import type { WebSocketShimOptions } from '../src/platform/websocket.js';
 import { buildCoordinator as realBuildCoordinator, type CoordinatorCtx } from '../src/runtime/coordinator.js';
 import { crashAt } from '../src/crash-points.js';
@@ -42,6 +42,7 @@ let exitCodes: number[];
 let handles: MainHandle[];
 let built: { coordinator: { destroy?(): void } } | undefined;
 let diag: { blobVersion?: number; initialCatchUpSettled: boolean };
+let budgetsInDb: number[] = [1];
 let origFetch: typeof fetch;
 
 beforeEach(async () => {
@@ -110,6 +111,7 @@ function fakeBuilt(ctx: CoordinatorCtx, activate?: (ctx: CoordinatorCtx) => Prom
       onSyncStatus: () => () => {},
     },
     activate: vi.fn(async () => { calls.push('activate'); await activate?.(ctx); }),
+    budgetIds: vi.fn(() => budgetsInDb),
     rules: { onSocketOpenOrClose: vi.fn(() => calls.push('rules')) },
     haltWith: vi.fn(async (r: string) => { sm.halt(r as never); calls.push('haltWith:' + r); }),
     exit: vi.fn((code: number, reason: string) => { if (sm.scheduleExit(code as never, reason)) calls.push(`exit:${code}:${reason}`); }),
@@ -139,6 +141,26 @@ describe('startup order', () => {
     expect(calls.filter((c) => ['version', 'login', 'activate'].includes(c))).toEqual(['version', 'login', 'activate']);
     await vi.waitFor(() => expect(h.sm.state).toBe('live'));
     expect(fake!.ctx.chains).toHaveLength(4);
+  });
+
+  it('a budgetId missing from the space halts config:budget_not_found, never live', async () => {
+    budgetsInDb = [4];
+    try {
+      await configure();
+      const { h } = await start();
+      await h.ready;
+      await vi.waitFor(() => expect(calls).toContain('haltWith:config:budget_not_found'));
+      expect(h.sm.state).toBe('halted');
+    } finally { budgetsInDb = [1]; }
+  });
+
+  it('a 200 with a non-JSON body at the version check halts bootstrap_failed:bad_response, no retry loop', async () => {
+    await configure();
+    const http = fakeHttp({ versionLatest: vi.fn(async () => { throw new BadResponse('/version/latest'); }) });
+    const { h } = await start([], {}, http);
+    await h.ready;
+    await vi.waitFor(() => expect(calls).toContain('haltWith:bootstrap_failed:bad_response'));
+    expect(http.versionLatest).toHaveBeenCalledTimes(1);
   });
 
   it("core's relative FX fetch (/api/...) resolves against config.url", async () => {

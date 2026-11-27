@@ -12,7 +12,7 @@ import { log } from './logging.js';
 import { StateMachine, type ExitCode } from './state.js';
 import { BUNDLED_VERSION } from './version.js';
 import type { FileChain } from './platform/files.js';
-import { classifyFailure, HeadlessHttp, installFetchBaseUrl } from './platform/http.js';
+import { BadResponse, classifyFailure, HeadlessHttp, installFetchBaseUrl } from './platform/http.js';
 import { recordHalt, trimHalts } from './platform/halts.js';
 import { Ledger } from './platform/ledger.js';
 import { Quarantine } from './platform/quarantine.js';
@@ -80,6 +80,8 @@ type Built = {
   };
   executeMutation(spec: MutationSpec, onPrepared: () => void): Promise<{ result: unknown }>;
   activate(): Promise<void>;
+  /** IDs of the budgets in the open DB for the configured space ([] before a DB is open). */
+  budgetIds(): number[];
   rules: { onSocketOpenOrClose(): void };
   haltWith(reason: HaltReason): Promise<void>;
   exit(code: ExitCode, reason: string): void;
@@ -447,7 +449,7 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       version = await withRetry('version check', () => http.versionLatest());
     } catch (e) {
       log('error', 'version check failed', { err: e });
-      return void (await halt('version_mismatch'));
+      return void (await halt(e instanceof BadResponse ? 'bootstrap_failed:bad_response' : 'version_mismatch'));
     }
     if (!version) return;
     info.serverVersion = version.build_version;
@@ -463,14 +465,21 @@ export function runStartup(argv: string[], deps: MainDeps): Startup {
       session = await withRetry('login', () => http.login(config!.user, password!));
     } catch (e) {
       log('error', 'login failed', { err: e });
-      return void (await halt('auth_failed'));
+      return void (await halt(e instanceof BadResponse ? 'bootstrap_failed:bad_response' : 'auth_failed'));
     }
     if (!session || aborted()) return;
     token = session.token;
     scheduleRefresh(session.expiresAt);
     // 9. activate (10 runs inside onSpaceActivated)
     await built.activate();
-    if (!aborted()) info.readsOpen = true; // onSpaceActivated judged the activation without a verdict
+    if (!aborted()) {
+      const budgets = built.budgetIds();
+      if (!budgets.includes(config!.budgetId)) {
+        log('error', 'budgetId is not a budget of the space', { budgetId: config!.budgetId, budgets });
+        return void (await halt('config:budget_not_found'));
+      }
+      info.readsOpen = true; // onSpaceActivated judged the activation without a verdict
+    }
     crashAt('before_catchup_settled');
     watchSettled();
   }

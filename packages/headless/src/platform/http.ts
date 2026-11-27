@@ -29,6 +29,22 @@ export class ServerFailure extends Error {
     this.name = 'ServerFailure';
   }
 }
+/** A 2xx whose body is not JSON (e.g. the SPA's HTML when `url` misses `/api/v1`): retrying cannot help. */
+export class BadResponse extends ServerFailure {
+  constructor(readonly path: string, cause?: unknown) {
+    super(200, `non-JSON 2xx from ${path}`);
+    this.name = 'BadResponse';
+    this.cause = cause;
+  }
+}
+/** Parses a 2xx body as JSON; a non-JSON body is a BadResponse (server), never a transport failure. */
+async function jsonOf<T>(res: Response, path: string): Promise<T> {
+  try {
+    return (await res.json()) as T;
+  } catch (e) {
+    throw new BadResponse(path, e);
+  }
+}
 export class AuthFailure extends Error {
   constructor() {
     super('unauthorized');
@@ -117,7 +133,7 @@ export class HeadlessHttp {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: user, password }),
     });
-    const { token } = (await res.json()) as { token: string };
+    const { token } = await jsonOf<{ token: string }>(res, HTTP_PATHS.login);
     let exp: unknown;
     try {
       exp = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString()).exp;
@@ -130,11 +146,11 @@ export class HeadlessHttp {
 
   async getProfile(): Promise<unknown | null> {
     const res = await this.request(HTTP_PATHS.profile, {}, true);
-    return res.status === 404 ? null : res.json();
+    return res.status === 404 ? null : jsonOf<unknown>(res, HTTP_PATHS.profile);
   }
 
   async listSpaces(): Promise<unknown[]> {
-    return (await this.request(HTTP_PATHS.budgetSpaces)).json() as Promise<unknown[]>;
+    return jsonOf<unknown[]>(await this.request(HTTP_PATHS.budgetSpaces), HTTP_PATHS.budgetSpaces);
   }
 
   async checkApiHealth(): Promise<boolean> {
@@ -156,7 +172,7 @@ export class HeadlessHttp {
       this.dbState = undefined; // never judge a later restore against a stale body
       return null;
     }
-    this.dbState = (await res.json()) as DatabaseStateBody;
+    this.dbState = await jsonOf<DatabaseStateBody>(res, HTTP_PATHS.databaseState);
     return this.dbState;
   }
 
@@ -178,9 +194,7 @@ export class HeadlessHttp {
   }
 
   async versionLatest(): Promise<{ build_version: string }> {
-    return (await this.request(HTTP_PATHS.versionLatest)).json() as Promise<{
-      build_version: string;
-    }>;
+    return jsonOf<{ build_version: string }>(await this.request(HTTP_PATHS.versionLatest), HTTP_PATHS.versionLatest);
   }
 
   lastBlobBound(): { present: boolean; value?: number } {

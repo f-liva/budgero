@@ -260,5 +260,7 @@ export function buildCoordinator(ctx: CoordinatorCtx) {
   const executeMutation = (spec: MutationSpec, onPrepared: () => void) =>
     runMutationPipeline(spec, { coordinator, services: () => servicesFor(currentDb!), runContinuousRules: false, onPrepared });
 
-  return { coordinator, activate, rules, deps, haltWith, exit, executeMutation };
+  const budgetIds = (): number[] =>
+    currentDb === undefined ? [] : servicesFor(currentDb).budgets.getAllBudgets(ctx.spaceId).map((b) => b.ID as number);
+  return { coordinator, activate, budgetIds, rules, deps, haltWith, exit, executeMutation };
 }

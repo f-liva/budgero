@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  AuthFailure, HeadlessHttp, ServerFailure, TransportFailure, classifyFailure,
+  AuthFailure, BadResponse, HeadlessHttp, ServerFailure, TransportFailure, classifyFailure,
   installFetchBaseUrl, throwingUploadBlob,
 } from '../src/platform/http.js';
 
@@ -18,6 +18,15 @@ const blob = (v?: string) =>
   new Response(new Uint8Array([1, 2]), { status: 200, headers: v === undefined ? {} : { 'X-Mutation-Version': v } });
 
 describe('failure classification', () => {
+  it('a 200 with an HTML body (the SPA, wrong base url) is BadResponse, classified server, never transport', async () => {
+    const html = () => new Response('<!doctype html><html></html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+    for (const call of [(h: HeadlessHttp) => h.versionLatest(), (h: HeadlessHttp) => h.login('u', 'p'), (h: HeadlessHttp) => h.listSpaces()]) {
+      const { http } = make(html);
+      const e = await call(http).catch((x) => x);
+      expect(e).toBeInstanceOf(BadResponse);
+      expect(classifyFailure(e)).toBe('server');
+    }
+  });
   it('ECONNREFUSED is transport', async () => {
     const { http } = make(() => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); });
     const e = await http.listSpaces().catch((x) => x);
