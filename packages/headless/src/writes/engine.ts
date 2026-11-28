@@ -23,6 +23,8 @@ export interface WriteRequest {
   /** Validated by the route (policy + schema, §9). */
   ops: Array<{ op: string; args: Record<string, unknown>; create: boolean }>;
   generated?: { transferId?: string };
+  /** Fixed op ids (one per op) instead of the nonce-derived ones: the push-queue drain reuses the web app's id. */
+  opIds?: string[];
 }
 
 export interface EngineDeps {
@@ -83,6 +85,11 @@ export class WriteEngine {
     }
   }
 
+  /** A ledger record exists for this Idempotency-Key. */
+  hasRecord(key: string): boolean {
+    return this.d.ledger.byKey(key) !== undefined;
+  }
+
   /** §7.6 rebuild: answer every request still waiting on dequeues at once. */
   async answerInFlight(): Promise<void> {
     for (const f of [...this.inFlight]) f.settle(this.fromRecord(f.key, f.executed));
@@ -125,7 +132,7 @@ export class WriteEngine {
         ? { ...prev, base } // §8.3 re-execution: same opIds, base refreshed
         : {
             key: req.key, bodyHash: hash, nonce, base, reordered: false, partial: false, generated: req.generated ?? {},
-            ops: req.ops.map((o, i) => ({ opId: opIdFor(nonce, i + 1), state: 'intent' as const, ...(o.create ? { create: true } : {}) })),
+            ops: req.ops.map((o, i) => ({ opId: req.opIds?.[i] ?? opIdFor(nonce, i + 1), state: 'intent' as const, ...(o.create ? { create: true } : {}) })),
           };
       await ledger.upsert(rec);
       crashAt('after_ledger_intent', this.d.outbox?.());

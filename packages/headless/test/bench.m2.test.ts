@@ -18,7 +18,7 @@ import {
 const ALLOWED = [
   'POST /api/v1/auth/local/login', 'GET /api/v1/profile', 'GET /api/v1/budget-spaces', 'HEAD /api/v1/health',
   'GET /api/v1/database/blob', 'GET /api/v1/database/state', 'GET /api/v1/version/latest', 'GET /api/v1/ws/sync',
-  'GET /api/v1/exchange-rates',
+  'GET /api/v1/exchange-rates', 'GET /api/v1/push/queue', /^PUT \/api\/v1\/push\/queue\/[^/]+$/,
 ];
 const WRITE_POINTS = ['after_ledger_intent', 'after_ledger_queued_before_rename', 'after_outbox_add_before_send', 'after_send_before_ack', 'in_dequeuing_save'] as const;
 const DATE = '2026-11-21';

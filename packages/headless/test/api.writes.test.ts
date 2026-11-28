@@ -73,9 +73,9 @@ describe('POST /v1/ops/{op}', () => {
     expect(specs.map((s) => s.op)).toEqual(['payees.removeUnused']);
   });
 
-  it('missing / short / dotted Idempotency-Key ⇒ 422 schema', async () => {
+  it('missing / short / dotted / push-drain (pushq_) Idempotency-Key ⇒ 422 schema', async () => {
     const fx = await setup('live');
-    for (const k of [null, 'a'.repeat(15), 'a'.repeat(15) + '.']) {
+    for (const k of [null, 'a'.repeat(15), 'a'.repeat(15) + '.', 'pushq_' + 'a'.repeat(16)]) {
       const r = await post(fx, 'payees.add', PAYEE, k);
       expect(r.status).toBe(422);
       expect(await r.json()).toEqual({ error: 'schema', field: 'Idempotency-Key' });

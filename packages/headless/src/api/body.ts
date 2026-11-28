@@ -23,6 +23,7 @@ export async function readJsonBody(req: IncomingMessage, limit = 65_536): Promis
 /** §10: `Idempotency-Key` is required on writes. */
 export function idempotencyKey(req: IncomingMessage): string {
   const k = req.headers['idempotency-key'];
-  if (typeof k !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(k)) throw new SchemaError('Idempotency-Key');
+  // pushq_ is the push drain's key space: a REST key there would turn a pending push into key_reuse
+  if (typeof k !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(k) || k.startsWith('pushq_')) throw new SchemaError('Idempotency-Key');
   return k;
 }
