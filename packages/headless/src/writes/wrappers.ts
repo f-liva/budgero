@@ -47,8 +47,9 @@ export const deleteTransaction = (id: string, b: number): Plan => ({ ops: [call(
 
 // fixed order, so a retry hashes and issues the same ops
 const PATCH_COLUMNS = [
-  ['memo', 'memo'], ['payee', 'payee'], ['date', 'date'], ['categoryId', 'categoryid'], ['outflow', 'outflowconverted'],
-  ['inflow', 'inflowconverted'], ['accountId', 'accountid'],
+  // accountId before the amounts: they are then set in the destination account's currency, not re-converted
+  ['memo', 'memo'], ['payee', 'payee'], ['date', 'date'], ['categoryId', 'categoryid'], ['accountId', 'accountid'],
+  ['outflow', 'outflowconverted'], ['inflow', 'inflowconverted'],
 ] as const;
 
 export function patchTransaction(id: string, body: Body, b: number): Plan {

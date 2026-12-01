@@ -86,8 +86,13 @@ export function assertOwnership(op: string, args: Record<string, unknown>, servi
   if (op === 'transactions.addTransfer') assertTransferLegs(args, services);
   // A transfer leg (or split mirror) moved alone can land on its partner's account or rescale across currencies:
   // the app edits those through the closed transfer ops, so the headless refuses it (decided 01/12/2026).
-  if (op === 'transactions.updateColumn' && args.columnName === 'AccountID' && services.transactions.getTransactionByID(args.id as number).TransferID) {
-    throw new SchemaError('newValue', 'a transfer leg cannot change account');
+  if (op === 'transactions.updateColumn' && args.columnName === 'AccountID') {
+    const row = services.transactions.getTransactionByID(args.id as number);
+    if (row.TransferID) throw new SchemaError('newValue', 'a transfer leg cannot change account');
+    // the registry's prepare (rejectMoveIntoTransferTarget) would throw after earlier PATCH ops landed
+    if (args.newValue !== row.AccountID && services.splits.getSplits(row.ID).some((l) => l.TransferAccountID === args.newValue)) {
+      throw new SchemaError('newValue', 'a split line transfers to that account');
+    }
   }
   if (op === 'transactions.deleteByRef') {
     // The row a push reference resolves to (domains/transactions.ts:1247); a miss is a no-op delete.

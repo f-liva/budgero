@@ -95,7 +95,7 @@ describe('transaction wrappers', () => {
   it('PATCH maps every field to its column, in the fixed order', async () => {
     const fx = await setup();
     await send(fx, 'PATCH', `/v1/transactions/${tx}`, { inflow: 1, outflow: 2, categoryId: catA, date: '2026-11-02', payee: 'P', memo: 'm', accountId: acct2 });
-    expect(ops().map((o) => o.args.columnName)).toEqual(['Memo', 'Payee', 'Date', 'CategoryID', 'OutflowConverted', 'InflowConverted', 'AccountID']);
+    expect(ops().map((o) => o.args.columnName)).toEqual(['Memo', 'Payee', 'Date', 'CategoryID', 'AccountID', 'OutflowConverted', 'InflowConverted']);
   });
 
   it('PATCH accountId ⇒ updateColumn AccountID; missing account or transfer leg ⇒ 422 accountId', async () => {

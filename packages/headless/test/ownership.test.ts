@@ -81,6 +81,16 @@ describe('assertOwnership', () => {
     expect(own('transactions.updateColumn', { id: leg, columnName: 'Memo', newValue: 'x' })).toBe('ok');
   });
 
+  it("updateColumn AccountID onto a split line's transfer account ⇒ newValue; other accounts ok", async () => {
+    const parent = await s.transactions.addTransaction(ZERO_MILLI, asMilli(10), ids.acct, ids.cat, ids.mine, '2026-11-03', '', '', 'Shop');
+    const out = (o: number) => ({ Memo: '', OrderIndex: o, InflowConverted: ZERO_MILLI, OutflowConverted: asMilli(o), InflowNative: ZERO_MILLI, OutflowNative: asMilli(o) });
+    await s.splits.upsertSplits(parent, [{ ...out(4), CategoryID: ids.cat }, { ...out(6), TransferAccountID: ids.acct2 }]);
+    expect(own('transactions.updateColumn', { id: parent, columnName: 'AccountID', newValue: ids.acct2 })).toBe('newValue');
+    const third = (await s.accounts.createAccount('Cash', ids.mine, 'cash', 'EUR', ZERO_MILLI)).ID;
+    expect(own('transactions.updateColumn', { id: parent, columnName: 'AccountID', newValue: third })).toBe('ok');
+    expect(own('transactions.updateColumn', { id: parent, columnName: 'AccountID', newValue: ids.acct })).toBe('ok');
+  });
+
   it.each([
     ['transactions.add', () => ({ ...add(), accountId: ids.foreignAcct }), 'accountId'],
     ['transactions.add', () => ({ ...add(), labelId: ids.foreignLabel }), 'labelId'],
