@@ -37,7 +37,7 @@ export const OP_POLICY: { allowed: readonly string[]; destructive: readonly stri
 
 /** Columns `transactions.updateColumn` may touch (not `cleared`); enforced by M2 schemas. */
 export const UPDATE_COLUMN_ALLOWED = [
-  'outflowconverted', 'inflowconverted', 'categoryid', 'memo', 'date', 'payee',
+  'outflowconverted', 'inflowconverted', 'categoryid', 'memo', 'date', 'payee', 'accountid',
 ] as const;
 
 export function tierOf(op: string): OpTier {

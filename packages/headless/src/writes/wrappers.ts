@@ -6,6 +6,8 @@ import { SchemaError, validateArgs } from './schemas.js';
 export interface OpCall {
   op: string;
   args: Record<string, unknown>;
+  /** The request field an ownership failure on `newValue` is reported under (PATCH). */
+  field?: string;
 }
 export interface Plan {
   /** Shape-validated ops; empty when they can only be built from the DB (`/move`). */
@@ -46,7 +48,7 @@ export const deleteTransaction = (id: string, b: number): Plan => ({ ops: [call(
 // fixed order, so a retry hashes and issues the same ops
 const PATCH_COLUMNS = [
   ['memo', 'memo'], ['payee', 'payee'], ['date', 'date'], ['categoryId', 'categoryid'], ['outflow', 'outflowconverted'],
-  ['inflow', 'inflowconverted'],
+  ['inflow', 'inflowconverted'], ['accountId', 'accountid'],
 ] as const;
 
 export function patchTransaction(id: string, body: Body, b: number): Plan {
@@ -54,7 +56,7 @@ export function patchTransaction(id: string, body: Body, b: number): Plan {
   const tx = idParam(id);
   const ops: OpCall[] = [];
   for (const [field, columnName] of PATCH_COLUMNS) {
-    if (Object.hasOwn(body, field)) ops.push(as(field, () => call('transactions.updateColumn', { id: tx, columnName, newValue: body[field] }, b)));
+    if (Object.hasOwn(body, field)) ops.push({ ...as(field, () => call('transactions.updateColumn', { id: tx, columnName, newValue: body[field] }, b)), field });
   }
   if (Object.hasOwn(body, 'cleared')) ops.push(as('cleared', () => call('transactions.setCleared', { ids: [tx], cleared: body.cleared }, b)));
   if (ops.length === 0) throw new SchemaError('body', 'no field to update');

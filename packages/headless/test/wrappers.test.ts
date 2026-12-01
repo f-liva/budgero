@@ -16,6 +16,8 @@ let db: unknown;
 let s: Services;
 let budgetId: number;
 let acct: number;
+let acct2: number;
+let leg: number; // a transfer leg
 let tx: number;
 let catA: number; // Nov 1000 assigned, nothing spent
 let catB: number;
@@ -30,12 +32,14 @@ beforeAll(async () => {
   s = servicesFor(db as object);
   budgetId = await s.budgets.createBudget({ name: 'B', display_currency: 'EUR', badge_icon: 'x', number_format: 'en-US', create_default_categories: true });
   acct = (await s.accounts.createAccount('A', budgetId, 'checking', 'EUR', ZERO_MILLI)).ID;
+  acct2 = (await s.accounts.createAccount('S', budgetId, 'savings', 'EUR', ZERO_MILLI)).ID;
   [catA, catB, catC] = s.monthlyBudgets.getMonthlyBudget(M, budgetId).slice(0, 3).map((r) => r.CategoryID) as [number, number, number]; // budget rows, not system categories
   s.monthlyBudgets.upsertMonthlyAssignment(catA, asMilli(1000), M, budgetId);
   s.monthlyBudgets.upsertMonthlyAssignment(catC, asMilli(1000), M, budgetId);
   s.monthlyBudgets.upsertMonthlyAssignment(catC, asMilli(100), '2026-12', budgetId);
   await s.transactions.addTransaction(ZERO_MILLI, asMilli(1100), acct, catC, budgetId, '2026-12-05', '', '', 'Shop');
   tx = await s.transactions.addTransaction(ZERO_MILLI, asMilli(10), acct, catB, budgetId, '2026-11-05', '', '', 'Shop');
+  leg = await s.transactions.addTransaction(ZERO_MILLI, asMilli(5), acct, catB, budgetId, '2026-11-06', '', 'tid-1', 'Shop');
   vi.restoreAllMocks();
 });
 beforeEach(() => {
@@ -90,8 +94,18 @@ describe('transaction wrappers', () => {
 
   it('PATCH maps every field to its column, in the fixed order', async () => {
     const fx = await setup();
-    await send(fx, 'PATCH', `/v1/transactions/${tx}`, { inflow: 1, outflow: 2, categoryId: catA, date: '2026-11-02', payee: 'P', memo: 'm' });
-    expect(ops().map((o) => o.args.columnName)).toEqual(['Memo', 'Payee', 'Date', 'CategoryID', 'OutflowConverted', 'InflowConverted']);
+    await send(fx, 'PATCH', `/v1/transactions/${tx}`, { inflow: 1, outflow: 2, categoryId: catA, date: '2026-11-02', payee: 'P', memo: 'm', accountId: acct2 });
+    expect(ops().map((o) => o.args.columnName)).toEqual(['Memo', 'Payee', 'Date', 'CategoryID', 'OutflowConverted', 'InflowConverted', 'AccountID']);
+  });
+
+  it('PATCH accountId ⇒ updateColumn AccountID; missing account or transfer leg ⇒ 422 accountId', async () => {
+    const fx = await setup();
+    await send(fx, 'PATCH', `/v1/transactions/${tx}`, { accountId: acct2 });
+    expect(ops()).toEqual([{ op: 'transactions.updateColumn', args: { id: tx, columnName: 'AccountID', newValue: acct2 } }]);
+    await schema(await send(fx, 'PATCH', `/v1/transactions/${tx}`, { accountId: 999999 }, 'key-0000000000000002'), 'accountId');
+    await schema(await send(fx, 'PATCH', `/v1/transactions/${leg}`, { accountId: acct2 }, 'key-0000000000000003'), 'accountId');
+    await schema(await send(fx, 'PATCH', `/v1/transactions/${tx}`, { accountId: 0 }, 'key-0000000000000004'), 'accountId');
+    expect(executed).toHaveLength(1);
   });
 
   it('PATCH {} and PATCH {foo:1} ⇒ 422 schema, no record, lock released', async () => {

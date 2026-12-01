@@ -72,6 +72,15 @@ describe('assertOwnership', () => {
     expect(own('transactions.updateColumn', { id: ids.foreignTx, columnName: 'Memo', newValue: 'x' })).toBe('id');
   });
 
+  it('updateColumn AccountID: own account ok; foreign or missing account, transfer leg ⇒ newValue', async () => {
+    expect(own('transactions.updateColumn', { id: ids.tx, columnName: 'AccountID', newValue: ids.acct2 })).toBe('ok');
+    expect(own('transactions.updateColumn', { id: ids.tx, columnName: 'AccountID', newValue: ids.foreignAcct })).toBe('newValue');
+    expect(own('transactions.updateColumn', { id: ids.tx, columnName: 'AccountID', newValue: 999999 })).toBe('newValue');
+    const leg = await s.transactions.addTransaction(ZERO_MILLI, asMilli(5), ids.acct, ids.cat, ids.mine, '2026-11-02', '', 'tid-1', 'Shop');
+    expect(own('transactions.updateColumn', { id: leg, columnName: 'AccountID', newValue: ids.acct2 })).toBe('newValue');
+    expect(own('transactions.updateColumn', { id: leg, columnName: 'Memo', newValue: 'x' })).toBe('ok');
+  });
+
   it.each([
     ['transactions.add', () => ({ ...add(), accountId: ids.foreignAcct }), 'accountId'],
     ['transactions.add', () => ({ ...add(), labelId: ids.foreignLabel }), 'labelId'],

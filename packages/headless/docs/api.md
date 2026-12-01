@@ -76,7 +76,7 @@ body of at most 64 KiB. Amounts are integer milliunits. Ids are checked against 
 |---|---|
 | `POST /v1/ops/{op}` | the op, body = its args (§9 schema; tier from `GET /v1/ops`) |
 | `POST /v1/transactions` | 1 × `transactions.add`, body = its args |
-| `PATCH /v1/transactions/{id}` | one `transactions.updateColumn` per field, in this order: `memo`, `payee`, `date`, `categoryId`, `outflow`, `inflow`; then `cleared` ⇒ `transactions.setCleared`. At least one field |
+| `PATCH /v1/transactions/{id}` | one `transactions.updateColumn` per field, in this order: `memo`, `payee`, `date`, `categoryId`, `outflow`, `inflow`, `accountId`; then `cleared` ⇒ `transactions.setCleared`. At least one field. `accountId` moves the row (core converts across currencies); a missing/foreign account or a transfer leg ⇒ `422 field accountId` |
 | `DELETE /v1/transactions/{id}` | 1 × `transactions.delete` (no body) |
 | `POST /v1/transfers` | 1 × `transactions.addTransfer` (`{source, destination, time?}`); `transferId` generated and kept for retries |
 | `PUT /v1/months/{YYYY-MM}/categories/{id}/assigned` | 1 × `monthlyBudgets.upsertAssignment`; body `{amount, allowOverAssign?, allowOverspend?}`, `amount` = the new assigned total |

@@ -90,6 +90,12 @@ describe('validateArgs', () => {
     expect(field('transactions.updateColumn', { id: 1, columnName: 'Memo', newValue: 'x', budgetId: 7 })).toBe('budgetId');
   });
 
+  it("updateColumn 'AccountID' normalised and accepted; account id newValue", () => {
+    expect(v('transactions.updateColumn', { id: 1, columnName: 'account_id', newValue: 4 })).toEqual({ id: 1, columnName: 'AccountID', newValue: 4 });
+    expect(field('transactions.updateColumn', { id: 1, columnName: 'accountid', newValue: 0 })).toBe('newValue');
+    expect(field('transactions.updateColumn', { id: 1, columnName: 'AccountID', newValue: '4' })).toBe('newValue');
+  });
+
   it("accounts.update with type ⇒ schema; copy has type '' and currency ''", () => {
     expect(field('accounts.update', { id: 1, name: 'n', type: 'savings' })).toBe('type');
     for (const k of ['currency', 'metadata', 'onBudget', 'linked_category_id', 'cc_payment_category_id', 'debt_total', 'paid_so_far']) {
@@ -201,7 +207,7 @@ describe('argument-guard completeness (spec §9)', () => {
     { guard: 'addTransfer transferId is generated', op: 'transactions.addTransfer', args: { ...TWO_LEGS, transferId: 'x' }, field: 'transferId' },
     // updateColumn column / values
     { guard: 'updateColumn cleared column', op: 'transactions.updateColumn', args: { id: 1, columnName: 'cleared', newValue: true }, field: 'columnName' },
-    { guard: 'updateColumn column outside the allowlist', op: 'transactions.updateColumn', args: { id: 1, columnName: 'accountid', newValue: 2 }, field: 'columnName' },
+    { guard: 'updateColumn column outside the allowlist', op: 'transactions.updateColumn', args: { id: 1, columnName: 'exchangerate', newValue: 2 }, field: 'columnName' },
     { guard: 'updateColumn missing column', op: 'transactions.updateColumn', args: { id: 1, newValue: 2 }, field: 'columnName' },
     { guard: 'updateColumn non-integer id-column value', op: 'transactions.updateColumn', args: { id: 1, columnName: 'categoryid', newValue: '3' }, field: 'newValue' },
     { guard: 'updateColumn non-positive id-column value', op: 'transactions.updateColumn', args: { id: 1, columnName: 'categoryid', newValue: 0 }, field: 'newValue' },

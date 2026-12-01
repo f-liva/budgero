@@ -141,10 +141,11 @@ const normaliseColumn = (name: unknown) => String(name ?? '').toLowerCase().repl
 /** The web app's spelling, sent on: core's undated-date hint matches `'Date'` (core transactions/index.ts:853). */
 const COLUMN_NAME: Record<(typeof UPDATE_COLUMN_ALLOWED)[number], string> = {
   outflowconverted: 'OutflowConverted', inflowconverted: 'InflowConverted', categoryid: 'CategoryID',
-  memo: 'Memo', date: 'Date', payee: 'Payee',
+  memo: 'Memo', date: 'Date', payee: 'Payee', accountid: 'AccountID',
 };
 const COLUMN_VALUE: Record<string, Field> = {
   outflowconverted: 'amount', inflowconverted: 'amount', categoryid: id('category'), memo: 'str', date: 'date', payee: 'str',
+  accountid: id('account'),
 };
 
 export const SCHEMAS: Record<string, OpSchema> = {

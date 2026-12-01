@@ -29,7 +29,16 @@ async function submit(ctx: ApiCtx, key: string, method: string, path: string, bo
   if (!answerable && ctx.sm.state !== 'outbox_blocked') {
     const services = readServices(ctx);
     if (services) {
-      const own = (xs: OpCall[]) => { for (const o of xs) assertOwnership(o.op, o.args, services, budgetId); return xs; }; // validated copies
+      const own = (xs: OpCall[]) => {
+        for (const o of xs) {
+          try {
+            assertOwnership(o.op, o.args, services, budgetId); // validated copies
+          } catch (e) {
+            throw e instanceof SchemaError && e.field === 'newValue' && o.field ? new SchemaError(o.field) : e;
+          }
+        }
+        return xs;
+      };
       ops = own(ops);
       if (plan.live) ops = own(plan.live(services));
     } else return NOT_READY; // live checks need the DB
@@ -43,7 +52,7 @@ async function submit(ctx: ApiCtx, key: string, method: string, path: string, bo
     o.args.transferId = generated.transferId;
   }
   return await ctx.writes!.execute({
-    key, method, path, body, ops: ops.map((o) => ({ ...o, create: CREATE_OPS.includes(o.op) })), generated,
+    key, method, path, body, ops: ops.map(({ op, args }) => ({ op, args, create: CREATE_OPS.includes(op) })), generated,
   });
 }
 
